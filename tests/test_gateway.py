@@ -452,7 +452,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             "/v1/%2e%2e/metrics",
             "/v1/%252e%252e/metrics",
             "/v1/%2e%2e",
-            "/v1/%2e%2e/v10/models",
+            "/v1/%2e%2e/v1x/models",
             "/v1/chat/completions%23frag",
             "/v1/chat/completions%3fx=1",
         )
@@ -467,7 +467,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
 
         # Raw uncollapsed dot-segment escapes delivered directly over ASGI scope
         # (matching non-normalizing raw socket clients).
-        for raw_escape in ("/v1/../metrics", "/v1/..", "/v1/../v10/models"):
+        for raw_escape in ("/v1/../metrics", "/v1/..", "/v1/../v1x/models"):
             with self.subTest(raw_escape=raw_escape):
                 messages: list[MutableMapping[str, Any]] = []
 

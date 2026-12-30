@@ -209,7 +209,7 @@ def _error(
     )
 
 
-def _normalize_v1_path(raw_path: str) -> tuple[str, str] | None:
+def _normalize_api_subpath(raw_path: str) -> tuple[str, str] | None:
     """Validate and normalize a /v1 subpath against encoded traversal."""
 
     if not raw_path or any(c in raw_path for c in _FORBIDDEN_PATH_CHARS):
@@ -308,7 +308,7 @@ class _HeldStreamingResponse(StreamingResponse):
 
 
 @app.api_route("/v1/{path:path}", methods=["GET", "POST", "DELETE", "PUT", "PATCH"])
-async def proxy_v1(path: str, request: Request) -> Response:
+async def proxy_openai(path: str, request: Request) -> Response:
     if not authorized(request):
         return _error(
             "Invalid or missing API key",
@@ -326,7 +326,7 @@ async def proxy_v1(path: str, request: Request) -> Response:
     else:
         candidate_path = path
 
-    normalized = _normalize_v1_path(candidate_path)
+    normalized = _normalize_api_subpath(candidate_path)
     if normalized is None:
         log.warning("rejected invalid request path /v1/%r", candidate_path)
         return _error("Invalid request path", "invalid_request_error", 400)

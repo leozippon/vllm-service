@@ -17,6 +17,8 @@ import re
 import subprocess
 import sys
 import tempfile
+
+sys.dont_write_bytecode = True
 import threading
 import time
 import uuid
@@ -98,7 +100,7 @@ NEEDLE_DEFAULT_SLOTS = 5
 
 AGENT_SESSIONS = 4
 AGENT_ROUNDS = 4
-AGENT_ROUND1_TOKENS = 30_000
+AGENT_INITIAL_PROMPT_TOKENS = 30_000
 AGENT_TOOL_TOKENS = 7_000
 AGENT_OUTPUT_TOKENS = 3_000
 DEFAULT_REASONING_EFFORT = "xhigh"
@@ -109,6 +111,7 @@ SHORT_CHAT_PERIOD_S = 15.0
 SHORT_CHAT_TURN_TOKENS = (200, 400, 700)
 SHORT_CHAT_OUTPUT_TOKENS = 256
 
+VALID_ACCURACY_CHECKS = ("tf_short", "tf_deep", "needle", "traces", "trace_replay")
 TRACE_MAX_TOKENS = 1200
 TRACE_REPLAY_TOKENS = 900
 TRACE_WORKERS = 4
@@ -161,6 +164,7 @@ def load_api_key() -> str:
         return direct
     if not ENV_FILE.is_file():
         raise BenchmarkError("VLLM_API_KEY is not set and .env is missing")
+    found = ""
     for raw in ENV_FILE.read_text(encoding="utf-8").splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
@@ -170,9 +174,9 @@ def load_api_key() -> str:
         if key.startswith("export "):
             key = key[7:].strip()
         if key == "VLLM_API_KEY":
-            got = value.strip().strip("'\"")
-            if got:
-                return got
+            found = value.strip().strip("'\"")
+    if found:
+        return found
     raise BenchmarkError("VLLM_API_KEY is not set")
 
 
@@ -206,7 +210,7 @@ def parse_prom(text: str) -> tuple[dict[str, float], dict[str, float]]:
         try:
             if "{" in line:
                 name, rest = line.split("{", 1)
-                _, rhs = rest.split("}", 1)
+                _, rhs = rest.rsplit("}", 1)
                 val_s = rhs.strip().split()[0]
             else:
                 name, val_s = line.split()[:2]
@@ -822,7 +826,7 @@ def cmd_bootfacts(args: argparse.Namespace) -> int:
     return 0
 
 
-def prompt_top1_id(slot: object) -> int | None:
+def prompt_argmax_id(slot: object) -> int | None:
     if not isinstance(slot, dict):
         return None
     best_id: int | None = None
@@ -869,7 +873,7 @@ def tf_score_prompt(
     if not isinstance(pl, list):
         raise BenchmarkError("prompt_logprobs missing")
     for rec in chosen:
-        rec["top1_id"] = prompt_top1_id(pl[int(rec["index"])])
+        rec["argmax_id"] = prompt_argmax_id(pl[int(rec["index"])])
         rec.pop("decoded_token", None)
     return {
         "prompt_tokens": len(ids),
@@ -1161,20 +1165,40 @@ def cmd_accuracy(args: argparse.Namespace) -> int:
         print(f"refusing to overwrite existing result: {out_path}", file=sys.stderr)
         return 1
     checks = {c.strip() for c in args.checks.split(",") if c.strip()}
-    tf_deep_depths = (
-        tuple(int(x) for x in args.tf_deep_depths.split(",") if x.strip())
-        if getattr(args, "tf_deep_depths", None)
-        else TF_DEEP_DEPTHS
-    )
-    needle_lengths = (
-        tuple(int(x) for x in args.needle_lengths.split(",") if x.strip())
-        if getattr(args, "needle_lengths", None)
-        else NEEDLE_GRID_LENGTHS
-    )
-    if args.needle_slots > len(NEEDLE_GRID_CODES):
+    if not checks:
+        raise BenchmarkError("--checks must name at least one accuracy check")
+    unknown_checks = sorted(checks - set(VALID_ACCURACY_CHECKS))
+    if unknown_checks:
         raise BenchmarkError(
-            f"--needle-slots {args.needle_slots} exceeds the "
-            f"{len(NEEDLE_GRID_CODES)} distinct needle codes defined"
+            f"unknown accuracy check(s): {', '.join(unknown_checks)} "
+            f"(expected subset of {', '.join(VALID_ACCURACY_CHECKS)})"
+        )
+    if "trace_replay" in checks and not args.traces:
+        raise BenchmarkError("--traces is required when trace_replay is selected")
+    try:
+        tf_deep_depths = (
+            tuple(int(x) for x in args.tf_deep_depths.split(",") if x.strip())
+            if getattr(args, "tf_deep_depths", None)
+            else TF_DEEP_DEPTHS
+        )
+        needle_lengths = (
+            tuple(int(x) for x in args.needle_lengths.split(",") if x.strip())
+            if getattr(args, "needle_lengths", None)
+            else NEEDLE_GRID_LENGTHS
+        )
+    except ValueError as exc:
+        raise BenchmarkError(f"depth and length grids must be integers: {exc}") from exc
+    if not tf_deep_depths or any(d <= 0 for d in tf_deep_depths):
+        raise BenchmarkError("--tf-deep-depths must contain positive integers")
+    if not needle_lengths or any(length <= 0 for length in needle_lengths):
+        raise BenchmarkError("--needle-lengths must contain positive integers")
+    if not 1 <= args.needle_slots <= len(NEEDLE_GRID_CODES):
+        raise BenchmarkError(
+            f"--needle-slots must be in 1..{len(NEEDLE_GRID_CODES)}, got {args.needle_slots}"
+        )
+    if not 1 <= args.tf_deep_positions <= TF_CONT_TOKENS - 1:
+        raise BenchmarkError(
+            f"--tf-deep-positions must be in 1..{TF_CONT_TOKENS - 1}, got {args.tf_deep_positions}"
         )
     errors: list[str] = []
     result: dict[str, Any] = {
@@ -1231,18 +1255,15 @@ def cmd_accuracy(args: argparse.Namespace) -> int:
         for check_name, fn in runners:
             if check_name not in checks:
                 continue
-            if check_name == "trace_replay" and not traces:
-                errors.append("trace_replay requested without --traces")
-                continue
             print(f"check {check_name}", file=sys.stderr, flush=True)
-            t0 = time.perf_counter()
+            started = time.perf_counter()
             try:
                 check_res = fn()
-                check_res["wall_s"] = time.perf_counter() - t0
+                check_res["wall_s"] = time.perf_counter() - started
                 result[check_name] = check_res
             except Exception as exc:
                 errors.append(f"{check_name}: {exc}")
-                result[check_name] = {"error": str(exc), "wall_s": time.perf_counter() - t0}
+                result[check_name] = {"error": str(exc), "wall_s": time.perf_counter() - started}
     result["ok"] = not errors
     atomic_write_json(out_path, result)
     print(f"wrote {out_path} ok={result['ok']}")
@@ -1274,7 +1295,7 @@ def _tf_pairs(
                 notes.append(f"{did}: token id mismatch at {a['index']}")
                 break
             diffs.append(abs(float(a["logprob"]) - float(b["logprob"])))
-            if a.get("top1_id") != b.get("top1_id"):
+            if a.get("argmax_id") != b.get("argmax_id"):
                 flips += 1
     return diffs, flips, len(diffs), notes
 
@@ -1306,6 +1327,7 @@ def cmd_acc_score(args: argparse.Namespace) -> int:
         "",
     ]
     code = 0
+    compared = 0
     if ref.get("corpus_sha") != cand.get("corpus_sha"):
         lines.append("FATAL: corpus differs, scores are not comparable")
         code = 1
@@ -1316,6 +1338,7 @@ def cmd_acc_score(args: argparse.Namespace) -> int:
     ):
         if check_name not in ref or check_name not in cand:
             continue
+        compared += 1
         diffs, flips, n, notes = _tf_pairs(ref, cand, check_name)
         if n:
             fr = flips / n
@@ -1331,6 +1354,7 @@ def cmd_acc_score(args: argparse.Namespace) -> int:
             lines.append(f"  note: {note}")
 
     if "tf_deep" in ref and "tf_deep" in cand:
+        compared += 1
         lines.append("deep teacher-forced (per depth):")
         rd = {int(d["depth_tokens"]): d for d in (ref["tf_deep"].get("depths") or []) if "depth_tokens" in d}
         cd = {int(d["depth_tokens"]): d for d in (cand["tf_deep"].get("depths") or []) if "depth_tokens" in d}
@@ -1376,6 +1400,7 @@ def cmd_acc_score(args: argparse.Namespace) -> int:
             )
 
     if "needle" in ref and "needle" in cand:
+        compared += 1
         rn = ref["needle"]
         cn = cand["needle"]
         lines.append(
@@ -1403,6 +1428,9 @@ def cmd_acc_score(args: argparse.Namespace) -> int:
             "while a 1-2 pp drop is below resolution."
         )
 
+    if compared == 0:
+        lines.append("FATAL: no overlapping accuracy checks between reference and candidate")
+        code = 1
     lines.append("")
     lines.append(
         "Power note: short teacher-forced and reasoning-trace replay carry tens "
@@ -1433,7 +1461,7 @@ def run_agent_mix(
     tok: Any,
     *,
     sessions: int,
-    round1_tokens: int,
+    initial_prompt_tokens: int,
     rounds: int,
     out_tokens: int,
     reasoning_effort: str = DEFAULT_REASONING_EFFORT,
@@ -1460,7 +1488,7 @@ def run_agent_mix(
 
     def long_session(sid: int) -> None:
         head = f"[session-{salt}-{sid}-{sid*7919:07d}]\n"
-        doc = corpus_text(tok, 300_000 + sid * 70_000, round1_tokens)
+        doc = corpus_text(tok, 300_000 + sid * 70_000, initial_prompt_tokens)
         messages: list[dict[str, Any]] = [
             {
                 "role": "user",
@@ -1582,7 +1610,7 @@ def run_agent_mix(
         mempoll = threading.Thread(target=mem_poller, daemon=True)
         poller.start()
         mempoll.start()
-        wall0 = time.perf_counter()
+        wall_started = time.perf_counter()
         sess_threads = [
             threading.Thread(target=long_session, args=(i,)) for i in range(sessions)
         ]
@@ -1594,7 +1622,7 @@ def run_agent_mix(
             th.join()
         done.set()
         driver.join()
-        wall = time.perf_counter() - wall0
+        wall = time.perf_counter() - wall_started
         stop.set()
         poller.join()
         mempoll.join(timeout=2.0)
@@ -1612,7 +1640,7 @@ def run_agent_mix(
         "scenario": {
             "sessions": sessions,
             "rounds": rounds,
-            "round1_tokens": round1_tokens,
+            "initial_prompt_tokens": initial_prompt_tokens,
             "output_tokens": out_tokens,
             "reasoning_effort": reasoning_effort,
             "salt": salt,
@@ -1673,7 +1701,7 @@ def scrape_extras(client: httpx.Client) -> dict[str, float | None]:
     for line in resp.text.splitlines():
         if line.startswith("vllm:spec_decode_num_accepted_tokens_per_pos_total"):
             try:
-                labels = line.split("{", 1)[1].split("}", 1)[0]
+                labels = line.split("{", 1)[1].rsplit("}", 1)[0]
                 match = re.search(r'position="(\d+)"', labels)
                 if match is None:
                     continue
@@ -1760,7 +1788,7 @@ def cmd_agent_mix(args: argparse.Namespace) -> int:
             served,
             tok,
             sessions=args.sessions,
-            round1_tokens=args.round1_tokens,
+            initial_prompt_tokens=args.initial_prompt_tokens,
             rounds=args.rounds,
             out_tokens=args.output_tokens,
             reasoning_effort=args.reasoning_effort,
@@ -2082,7 +2110,7 @@ def build_parser() -> argparse.ArgumentParser:
     am.add_argument("--tokenizer-path", required=True)
     am.add_argument("--sessions", type=int, default=AGENT_SESSIONS)
     am.add_argument("--rounds", type=int, default=AGENT_ROUNDS)
-    am.add_argument("--round1-tokens", type=int, default=AGENT_ROUND1_TOKENS)
+    am.add_argument("--initial-prompt-tokens", type=int, default=AGENT_INITIAL_PROMPT_TOKENS)
     am.add_argument("--output-tokens", type=int, default=AGENT_OUTPUT_TOKENS)
     am.add_argument("--reasoning-effort", default=DEFAULT_REASONING_EFFORT)
     am.add_argument("--no-warmup", action="store_true")
