@@ -19,7 +19,6 @@ The gateway verifies `VLLM_API_KEY` in constant time, strips hop-by-hop headers,
 | `config/profiles/<name>.conf` | Model checkpoint path, served name, task (`generate` or `embed`), default tensor-parallel size and max context length, default `VLLM_ARGS`, release date, knowledge cutoff, and summary note |
 | `config/deployments/active` | Active shared deployment ID, overridable per process via `VLLM_DEPLOYMENT` |
 | `config/deployments/<id>.conf` | Shared deployment profile, engine port, GPU set, CPU core budget, and `VLLM_LAUNCH_ARGS` overrides |
-| `config/kernels/l20/*.json` | Custom tuned L20 `fp8_w8a8` block `[128,128]` kernel configs preserved for `.venv` rebuilds |
 | `scripts/run-vllm` | Single engine launcher enforcing GPU allowlists, argument deduplication, `CUDA_HOME` and offline flags, loopback binding, and NUMA placement |
 | `.env` | Mode `0600` local secrets (`VLLM_API_KEY`, `HF_TOKEN`, `HF_ENDPOINT`), `VLLM_HOST_GPUS`, and optional gateway, readiness, or watchdog overrides |
 | `systemd/` | User unit definitions, restart and start-limit policies, cgroup memory and CPU bounds, and `ExecStartPost` readiness gating |
@@ -44,12 +43,6 @@ set -a
 source .env
 set +a
 .venv/bin/hf download organization/model-name --local-dir /Data/lzp/models/model-name --token "$HF_TOKEN"
-```
-
-Whenever `.venv` is recreated or upgraded, restore the preserved L20 block-FP8 kernel configs into `site-packages`:
-
-```console
-cp config/kernels/l20/*.json .venv/lib/python3.11/site-packages/vllm/model_executor/layers/quantization/utils/configs/
 ```
 
 Before assigning a new port pair on this shared host, check active listeners and space deployments at least ten ports apart:

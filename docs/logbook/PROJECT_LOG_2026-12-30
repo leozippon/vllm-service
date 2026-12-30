@@ -27,3 +27,10 @@
   - Live boot on GPUs `2,3` (`placement node=0 cpus=0-15`, `--gpu-memory-utilization 0.80`, MTP `num_speculative_tokens=1`) reached `active` in `188 s` (`init engine` `108.96 s`, JIT warmup `33.38 s`, `19` piecewise and `10` full CUDA graphs, `NRestarts=0`).
   - Engine telemetry (`eval/benchmark.py bootfacts`): `2,119,592` GPU KV cache tokens (`14.44 GiB` available KV cache memory, block size `2,112`), `2.02x` maximum concurrency at full `1,048,576`-token context, zero accuracy or duplicate-key warnings, and `41,895 MiB` / `41,965 MiB` total device memory on GPUs `2` and `3`.
   - Post-boot checks passed: zero `__pycache__/` created after live startup, backend `/health` `200`, gateway `/health/live` and `/health/ready` `200`, unauthenticated `/v1/models` `401`, authenticated `/v1/models` serving `qwen-4-35b-a3b-fp8-uncensored` (`max_model_len=1048576`), end-to-end `/v1/chat/completions` with `reasoning_effort="medium"` (mapped to `high`) returning separated `reasoning` and `content` under MTP speculative decoding, and `scripts/health-watchdog` exiting `0`.
+
+## Qwen3.8-27B-FP8 Retirement and Pi OpenAI Effort Alignment
+
+- Motivation: Retire `Qwen3.8-27B-FP8` permanently in favor of `Qwen4-35B-A3B-FP8-Abliterated` via `pi` and align `pi` thinking controls with Qwen4's four native `reasoning_effort` levels (`off`, `low`, `high`, `xhigh`).
+- Changes:
+  - Deleted `/Data/lzp/models/Qwen3.8-27B-FP8` (`29 GiB`), retired `config/profiles/qwen-3.8-27b-fp8.conf` and `config/deployments/qwen-3.8-27b-fp8.conf`, removed the 27B-specific `K=5120` dense FP8 `config/kernels/l20/` overrides and outdated `/Data2/lzp/vllm-eval/` 27B artifacts, and updated `README.md`, `AGENTS.md`, `docs/summary.md`, and `docs/measurement.md`.
+  - Updated `/home/lzp/.pi/agent/models.json` (`0600`) to remove `qwen-3.8-27b-fp8`, switch the `local` provider from legacy `qwen-chat-template` (boolean `enable_thinking` only) to standard `"thinkingFormat": "openai"`, and map `qwen-4-35b-a3b-fp8-uncensored` cleanly onto its four native tiers (`off` -> `none`, `low` -> `low`, `high` -> `high`, `xhigh` -> `xhigh`, with `minimal`, `medium`, and `max` hidden via `null`).

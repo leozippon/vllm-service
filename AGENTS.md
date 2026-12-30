@@ -8,7 +8,6 @@ Optimize inference speed and concurrency while preserving each model's native lo
 
 - `config/profiles/<name>.conf` defines one model checkpoint, served name, task (`generate` or `embed`), default tensor-parallel size and context length, default engine flags, release metadata, and summary note.
 - `config/deployments/active` names the single active shared deployment in `config/deployments/<id>.conf`, which layers GPU assignment, port, CPU core budget, and deployment launch overrides onto a model profile.
-- `config/kernels/l20/` preserves locally tuned NVIDIA L20 `fp8_w8a8` block `[128,128]` Triton kernel configurations outside `.venv` so runtime rebuilds stay reproducible.
 - `scripts/run-vllm` is the single engine launcher for both the shared deployment and foreground on-demand instances. `scripts/run-gateway`, `scripts/wait-ready`, `scripts/resolve-placement`, `scripts/health-watchdog`, and `scripts/list-profiles` share `scripts/_profile.sh`.
 - `gateway.py` runs the authenticated loopback OpenAI-compatible proxy in front of the shared deployment.
 - `eval/benchmark.py` runs direct-engine boot telemetry, mixed agent load, teacher-forced and retrieval accuracy checks, and OpenAI API conformance checks.
@@ -17,8 +16,6 @@ Optimize inference speed and concurrency while preserving each model's native lo
 ## Runtime Environment
 
 The service executes from `.venv` in this repository, a Python 3.11 virtual environment ignored by Git and synchronization tools. Every entry script, unit test, and `pyright` check runs against `.venv/bin/python` so validation exercises the exact runtime interpreter.
-
-Rebuilding or upgrading `.venv` discards custom files inside `site-packages`. After any `.venv` rebuild, copy all JSON files from `config/kernels/l20/` into `.venv/lib/python3.11/site-packages/vllm/model_executor/layers/quantization/utils/configs/`.
 
 ## Shared-Host Guardrails
 

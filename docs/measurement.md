@@ -57,7 +57,7 @@ Run each candidate at least twice on one boot with distinct `--salt` values (for
 | --- | --- | --- | --- |
 | `tf_short` (short teacher-forced) | ~`40,429` token positions across `40` documents of `1,000` tokens | +/-`0.17` pp nominal flip-rate half-width (correlated within documents) | Fine-grained logprob and argmax shift relative to the recompile floor |
 | `tf_deep` (deep teacher-forced) | `384` positions by default (`4` depths up to `235k` x `96` top-20 probes, overridable via `--tf-deep-depths`) | +/-`1.24` pp at default `N=384` | Gross deep-context divergence and mean logprob shift across the target window |
-| `trace_replay` (reasoning-trace replay) | ~`20,296` positions across `30` per-model reference reasoning traces under `/Data2/lzp/vllm-eval/reference/` (for example `bf16-reference-traces.json`) | +/-`0.20` pp | Teacher-forced agreement on multi-step reasoning text |
+| `trace_replay` (reasoning-trace replay) | ~`20,296` positions across `30` per-model reference reasoning traces under `/Data2/lzp/vllm-eval/reference/` | +/-`0.20` pp | Teacher-forced agreement on multi-step reasoning text |
 | `needle` (needle retrieval grid) | `100` items by default (`4` lengths up to `250k` x `5` depths x `5` codes, overridable via `--needle-lengths`) | `100/100` bounds true failure rate below `3%` (`95%` one-sided) | Ground-truth long-context retrieval (cannot resolve a `1` to `2` pp drop) |
 | `conformance` (API semantics) | `9` checks by default | Pass or fail | OpenAI parameter, tool-call, reasoning-parser, and streaming compatibility |
 
@@ -77,4 +77,4 @@ Three boundaries remain unmeasured offline: multi-round agentic coding correctne
 3. Capture `bootfacts` and verify that the active attention backend, block size, KV cache token count, full-context concurrency, and compile behavior match expectations before running load.
 4. Capture a matched control if the compile hash changed.
 5. Run two `agent-mix` passes with distinct `--salt` values on the first boot and one pass after a fresh restart.
-6. Run `accuracy` (`--checks tf_short,tf_deep,needle`, overriding `--tf-deep-depths` and `--needle-lengths` when testing wider or narrower context windows, plus `--checks trace_replay --traces /Data2/lzp/vllm-eval/reference/<model-traces>.json` such as `bf16-reference-traces.json`) and `conformance`, then score with `acc-score` and `load-compare`.
+6. Run `accuracy` (`--checks tf_short,tf_deep,needle`, overriding `--tf-deep-depths` and `--needle-lengths` when testing wider or narrower context windows, plus `--checks trace_replay --traces /Data2/lzp/vllm-eval/reference/<model-traces>.json`) and `conformance`, then score with `acc-score` and `load-compare`.

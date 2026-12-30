@@ -25,7 +25,7 @@ Two request semantics are handled cleanly across the boundary:
 - Tenant GPU isolation: `.env` declares `VLLM_HOST_GPUS`, and `scripts/run-vllm` rejects any launch naming a GPU outside that allowlist before touching devices.
 - Topology derivation: `scripts/resolve-placement` inspects `/sys/bus/pci/drivers/nvidia` under `LC_ALL=C` and `CUDA_DEVICE_ORDER=PCI_BUS_ID` to bind each launch with `numactl` to its GPUs' local NUMA node (taking the first `VLLM_CPU_CORES` cores for the shared deployment or the full node for an on-demand instance).
 - Validated CUDA JIT toolchain and bytecode hygiene: `scripts/_profile.sh` and the `systemd` units export `PYTHONDONTWRITEBYTECODE=1` so runtime starts never write `__pycache__` into the repository, and `scripts/run-vllm` sets `CUDA_HOME` from `${VLLM_CUDA_HOME-/usr/local/cuda}` only when both `bin/nvcc` and `lib64/libcudart.so` exist, placing `.venv/bin` and `$CUDA_HOME/bin` first on `PATH` so FlashInfer JIT compiles and links cleanly against `ninja`, `nvcc`, and `libcudart`.
-- Reproducible L20 kernels: custom tuned L20 `fp8_w8a8` block `[128,128]` kernel configs live in `config/kernels/l20/` for restoration into `.venv` after environment rebuilds.
+- Native L20 MoE kernels: `Qwen4-35B-A3B` block-FP8 MoE layers match upstream vLLM's built-in NVIDIA L20 `fused_moe` `[128,128]` kernel configuration directly without out-of-tree `.venv` patches.
 
 ## Readiness and Supervision
 
