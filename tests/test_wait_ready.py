@@ -1,4 +1,4 @@
-"""The ExecStartPost readiness gate: when it releases the unit and when it fails."""
+"""ExecStartPost readiness gate URL derivation, interval validation, and auth check."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ CURL = """#!/usr/bin/env bash
 url=${!#}
 printf '%s\\n' "$url" >>"$CURL_LOG"
 case "$url" in
-  */health) [[ ${HEALTH_OK:-1} == 1 ]] ;;
+  */health|*/readyz) [[ ${HEALTH_OK:-1} == 1 ]] ;;
   */v1/models) printf '%s' "${AUTH_STATUS:-401}" ;;
   *) exit 1 ;;
 esac
@@ -38,7 +38,7 @@ class WaitReadyTests(unittest.TestCase):
             "VLLM_READY_INTERVAL_SECONDS": "0.1",
         }
 
-    def run_gate(self, **overrides: str) -> subprocess.CompletedProcess:
+    def run_gate(self, **overrides: str) -> subprocess.CompletedProcess[str]:
         env = dict(self.env)
         env.update(overrides)
         return self.repo.run("wait-ready", **env)
@@ -50,18 +50,46 @@ class WaitReadyTests(unittest.TestCase):
         result = self.run_gate()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("unauthenticated requests are rejected", result.stdout)
-        # The gate probes the port the profile told the engine to bind, so a
-        # port change cannot leave it polling a dead endpoint for the whole
-        # start timeout after a full model load.
         self.assertEqual(
             self.probed(),
             [f"http://127.0.0.1:{PORT}/health", f"http://127.0.0.1:{PORT}/v1/models"],
         )
 
-    def test_explicit_url_overrides_the_derived_one(self) -> None:
-        result = self.run_gate(VLLM_READY_URL="http://upstream.invalid/health")
+    def test_explicit_url_and_auth_url_overrides(self) -> None:
+        result = self.run_gate(VLLM_READY_URL="http://upstream.invalid:9000/readyz")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.probed()[0], "http://upstream.invalid/health")
+        self.assertEqual(
+            self.probed(),
+            [
+                "http://upstream.invalid:9000/readyz",
+                "http://upstream.invalid:9000/v1/models",
+            ],
+        )
+
+        self.curl_log.unlink()
+        result = self.run_gate(
+            VLLM_READY_URL="http://upstream.invalid:9000/readyz",
+            VLLM_READY_AUTH_URL="http://auth-override.invalid:9001/v1/models",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(
+            self.probed(),
+            [
+                "http://upstream.invalid:9000/readyz",
+                "http://auth-override.invalid:9001/v1/models",
+            ],
+        )
+
+    def test_invalid_interval_fails_fast(self) -> None:
+        for bad in ("0", "0.0", "-1", "abc", "5s"):
+            with self.subTest(interval=bad):
+                result = self.run_gate(VLLM_READY_INTERVAL_SECONDS=bad)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(
+                    "VLLM_READY_INTERVAL_SECONDS must be a positive number",
+                    result.stderr,
+                )
+        self.assertFalse(self.curl_log.exists())
 
     def test_unauthenticated_upstream_fails_the_start(self) -> None:
         result = self.run_gate(AUTH_STATUS="200")
@@ -76,7 +104,6 @@ class WaitReadyTests(unittest.TestCase):
         self.assertIn("exited before becoming ready", result.stderr)
 
     def test_unreadable_profile_fails_the_start(self) -> None:
-        """Nothing can say where the engine should answer, so the unit must fail."""
         (self.repo.root / "config" / "deployments" / "active").unlink()
         result = self.run_gate()
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)

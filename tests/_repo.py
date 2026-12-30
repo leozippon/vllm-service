@@ -1,11 +1,4 @@
-"""A throwaway repository tree for exercising the entry scripts as real processes.
-
-These scripts decide whether a GPU box starts at all, so the tests run them as
-real processes against a synthetic copy of ``scripts/`` with a synthetic model
-profile and deployment. The engine itself is never launched: the runtime
-interpreter ``.venv/bin/python`` is a recorder that writes its argv and
-environment and exits.
-"""
+"""Throwaway repository fixture for exercising entry scripts as real processes."""
 
 from __future__ import annotations
 
@@ -26,8 +19,6 @@ PROFILE = "test-profile"
 DEPLOYMENT = "test-deployment"
 PORT = 65000
 
-# Synthetic topology for instances: four GPUs on NUMA node 0, whose CPUs exist
-# on any host that can run numactl.
 GPU_NODES = [0, 0, 0, 0]
 CPULISTS = {0: "0-1"}
 
@@ -68,8 +59,6 @@ class Repo:
         args: str | None = "(--enable-prefix-caching)",
         **overrides: str | None,
     ) -> None:
-        """Write a profile; an override of None leaves the name out entirely."""
-
         values: dict[str, str | None] = {
             "VLLM_MODEL_PATH": str(self.model),
             "VLLM_SERVED_MODEL_NAME": "test-model",
@@ -95,8 +84,6 @@ class Repo:
         launch_args: str | None = None,
         **overrides: str | None,
     ) -> None:
-        """Write a deployment; an override of None leaves the name out entirely."""
-
         values: dict[str, str | None] = {
             "VLLM_PROFILE": PROFILE,
             "VLLM_PORT": str(PORT),
@@ -114,7 +101,7 @@ class Repo:
 
     def run(
         self, script: str, *args: str, **extra_env: str
-    ) -> subprocess.CompletedProcess:
+    ) -> subprocess.CompletedProcess[str]:
         env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "HOME": str(self.root),
@@ -122,8 +109,7 @@ class Repo:
             "ARGV_LOG": str(self.argv_log),
             "ENV_LOG": str(self.env_log),
             "VLLM_SYSFS_ROOT": str(self.sysfs),
-            # Never let a test sweep the real /dev/shm.
-            "VLLM_OFFLOAD_DIR": str(self.root),
+            "VLLM_CUDA_HOME": "",
         }
         env.update(extra_env)
         return subprocess.run(
@@ -147,16 +133,12 @@ class Repo:
 
 
 def write_topology(root: Path, gpu_nodes: list[int], cpulists: dict[int, str]) -> Path:
-    """A synthetic sysfs: NVIDIA devices in PCI bus order, and their NUMA nodes.
-
-    ``gpu_nodes[i]`` is the NUMA node of the GPU that CUDA would number ``i``.
-    """
+    """Create a synthetic sysfs tree with NVIDIA PCI devices and NUMA nodes."""
 
     sysfs = root / "sysfs"
     shutil.rmtree(sysfs, ignore_errors=True)
     drivers = sysfs / "bus" / "pci" / "drivers" / "nvidia"
     drivers.mkdir(parents=True)
-    # The driver directory also holds bind/unbind/module; only devices count.
     (drivers / "bind").touch()
     for index, node in enumerate(gpu_nodes):
         device = drivers / f"0000:{index:02x}:00.0"

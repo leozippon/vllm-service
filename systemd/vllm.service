@@ -17,6 +17,7 @@ MemoryHigh=112G
 MemoryMax=128G
 MemorySwapMax=0
 WorkingDirectory=/Data/lzp/vllm-service
+Environment=PYTHONDONTWRITEBYTECODE=1
 EnvironmentFile=/Data/lzp/vllm-service/.env
 ExecStart=/Data/lzp/vllm-service/scripts/run-vllm
 # Type=simple would report active from the first second of a ~4-minute load.

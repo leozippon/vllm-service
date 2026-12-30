@@ -1,0 +1,60 @@
+# Local evaluation corpora/results, weights, runtime state, virtual environments, and caches.
+
+# Virtual environments and Python bytecode caches
+/.venv
+/.venv/
+/.venv*
+.venv
+.venv/
+.venv*
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.pyc
+
+# Evaluation datasets/outputs, model weights, logs, and build artifacts
+/eval/results/
+/eval/corpus/
+/data/
+/results/
+/outputs/
+/models/
+/checkpoints/
+/runs/
+/artifacts/
+/archive/
+/logs/
+/.runtime/
+/.pi/
+/build/
+/dist/
+*.egg-info/
+
+# Credentials and local environment overrides
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Model weights, binary arrays, archives, and log files
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.bin
+*.gguf
+*.onnx
+*.h5
+*.hdf5
+*.npz
+*.npy
+*.parquet
+*.tar
+*.tar.gz
+*.tgz
+*.zip
+*.zst
+*.so
+*.log

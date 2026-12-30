@@ -5,13 +5,8 @@
 #            [--tensor-parallel-size N] [--max-model-len N]
 #            [--gpu-memory-utilization F] [--extra-arg <token>]...
 #
-# The server binds 127.0.0.1:<port> on the named host GPUs, using the model and
-# engine defaults of config/profiles/<name>.conf. Each --extra-arg appends one
-# token to vLLM's arguments after the profile's own, so it can override them.
-# VLLM_API_KEY, when set in the environment, is the key the server requires.
-#
-# Without arguments it runs the shared deployment: config/deployments/active
-# names a deployment, which names a profile and supplies the options above.
+# Without arguments it runs the shared deployment named by
+# config/deployments/active (or VLLM_DEPLOYMENT in the environment).
 
 set -euo pipefail
 
@@ -22,8 +17,6 @@ USAGE="usage: run-vllm --profile <name> --gpus <i,j,...> --port <port> [--tensor
 
 if (($# == 0)); then
     load_deployment
-    # The deployment's readiness gate asserts that unauthenticated requests are
-    # refused, so a deployment without a key would never become ready.
     [[ -n "${VLLM_API_KEY:-}" ]] || fail "VLLM_API_KEY is required in the environment"
     if [[ -z "${VLLM_NUMA_NODES:-}" || -z "${VLLM_CPU_AFFINITY:-}" ]]; then
         [[ -n "${VLLM_CPU_CORES:-}" ]] || fail \
@@ -34,9 +27,6 @@ if (($# == 0)); then
     set -- --profile "$VLLM_PROFILE" --gpus "$VLLM_GPUS" --port "$VLLM_PORT" \
         ${VLLM_LAUNCH_ARGS[@]+"${VLLM_LAUNCH_ARGS[@]}"}
 else
-    # An instance binds to its GPUs' whole NUMA node. The core budget and an
-    # explicit binding are deployment policy and never arrive from the caller's
-    # environment.
     unset VLLM_CPU_CORES VLLM_CPU_AFFINITY VLLM_NUMA_NODES
 fi
 
@@ -69,7 +59,7 @@ positive_integer "$port" && ((port <= 65535)) || fail "--port must be a TCP port
     fail "--tensor-parallel-size must be a positive integer, got: $tp"
 [[ -z "$max_len" ]] || positive_integer "$max_len" || \
     fail "--max-model-len must be a positive integer, got: $max_len"
-[[ -z "$gmu" || "$gmu" =~ ^(0?\.[0-9]+|1(\.0+)?)$ ]] || \
+[[ -z "$gmu" || ( "$gmu" =~ ^(0?\.[0-9]+|1(\.0+)?)$ && "$gmu" =~ [1-9] ) ]] || \
     fail "--gpu-memory-utilization must be a fraction in (0, 1], got: $gmu"
 refuse_launcher_options "--extra-arg" ${extra[@]+"${extra[@]}"}
 
@@ -78,17 +68,12 @@ load_profile "$profile"
 tp=${tp:-$VLLM_TENSOR_PARALLEL_SIZE}
 max_len=${max_len:-$VLLM_MAX_MODEL_LEN}
 
-# One GPU per tensor-parallel rank: a mismatch either fails inside vLLM after a
-# long import or silently leaves a claimed GPU idle.
 IFS=, read -r -a gpu_list <<<"$gpus"
 ((${#gpu_list[@]} == tp)) || fail \
     "--gpus names ${#gpu_list[@]} GPU(s) but the tensor-parallel size is $tp; name one GPU per rank or pass --tensor-parallel-size"
 (($(printf '%s\n' "${gpu_list[@]}" | sort -u | wc -l) == ${#gpu_list[@]})) || \
     fail "--gpus names a GPU twice: $gpus"
 
-# VLLM_HOST_GPUS, when set, states which GPUs this machine has given the
-# service. Most GPUs on a shared host belong to someone else, and a wrong GPU
-# set also misplaces CPU and memory, so it is checked before anything acts.
 if [[ -n "${VLLM_HOST_GPUS:-}" ]]; then
     for gpu in "${gpu_list[@]}"; do
         [[ ",$VLLM_HOST_GPUS," == *",$gpu,"* ]] || \
@@ -101,20 +86,18 @@ case $VLLM_TASK in
     embed) runner=(--runner pooling --convert embed) ;;
 esac
 
-# GPU indices are host indices as nvidia-smi numbers them, which CUDA follows
-# only in PCI bus order. Profiles name local checkpoints, so nothing may reach
-# for the network, and the runtime's own tools come first on PATH.
+merge_engine_args "${VLLM_ARGS[@]}" ${extra[@]+"${extra[@]}"}
+
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 export CUDA_VISIBLE_DEVICES="$gpus"
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
-export PATH="$REPO_ROOT/.venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+cuda_candidate="${VLLM_CUDA_HOME-/usr/local/cuda}"
+unset CUDA_HOME CUDA_PATH
+if [[ -n "$cuda_candidate" && -x "$cuda_candidate/bin/nvcc" && -e "$cuda_candidate/lib64/libcudart.so" ]]; then
+    export CUDA_HOME="$cuda_candidate"
+fi
+export PATH="$REPO_ROOT/.venv/bin${CUDA_HOME:+:$CUDA_HOME/bin}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
-# A placement written on one machine must not carry another machine's core
-# numbering, so the NUMA node and CPU pool are derived from the GPUs through the
-# host's own topology: the node's first VLLM_CPU_CORES CPUs for the deployment,
-# whose core budget is policy on a shared host, and the whole node for an
-# instance. A deployment setting both VLLM_NUMA_NODES and VLLM_CPU_AFFINITY
-# bypasses the derivation. The binding is logged as part of the boot record.
 if [[ -z "${VLLM_NUMA_NODES:-}" || -z "${VLLM_CPU_AFFINITY:-}" ]]; then
     placement=$("$SCRIPT_DIR/resolve-placement" "$gpus" ${VLLM_CPU_CORES:+"$VLLM_CPU_CORES"})
     read -r VLLM_NUMA_NODES VLLM_CPU_AFFINITY <<<"$placement"
@@ -126,21 +109,9 @@ printf 'run-vllm: placement node=%s cpus=%s (gpus %s)\n' \
 [[ -n "${VLLM_API_KEY:-}" ]] || \
     printf 'run-vllm: VLLM_API_KEY is not set; the server accepts unauthenticated requests\n' >&2
 
-# vLLM only unlinks a /dev/shm CPU KV offload region on a clean shutdown path
-# that SIGTERM never reaches, so a configuration that offloads leaks one region
-# per restart. Reclaim the orphans before starting. A reclamation error is
-# reported but must not keep the engine from serving.
-"$SCRIPT_DIR/reclaim-offload-regions" || \
-    printf 'run-vllm: offload region reclamation failed; continuing\n' >&2
-
-# nvidia-smi must fail fast if the driver is unusable; both record the GPU and
-# host memory state in the log.
 /usr/bin/nvidia-smi
 /usr/bin/free -h
 
-# VLLM_API_KEY reaches vLLM through its environment default and never as
-# --api-key: /proc/<pid>/cmdline is world-readable on this shared host, and vLLM
-# echoes its parsed arguments into the log.
 exec /usr/bin/numactl \
     --physcpubind="$VLLM_CPU_AFFINITY" \
     --membind="$VLLM_NUMA_NODES" \
@@ -153,5 +124,4 @@ exec /usr/bin/numactl \
     --tensor-parallel-size "$tp" \
     --max-model-len "$max_len" \
     ${gmu:+--gpu-memory-utilization "$gmu"} \
-    "${VLLM_ARGS[@]}" \
-    ${extra[@]+"${extra[@]}"}
+    ${ENGINE_ARGS[@]+"${ENGINE_ARGS[@]}"}

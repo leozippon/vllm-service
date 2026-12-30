@@ -1,5 +1,7 @@
-# Shared preamble for the entry scripts: the runtime interpreter, and loaders
-# for model profiles and for the shared deployment. Sourced, never executed.
+# Shared preamble for the entry scripts: runtime interpreter, argument merging,
+# and loaders for model profiles and the shared deployment. Sourced, never executed.
+
+export PYTHONDONTWRITEBYTECODE=1
 
 fail() {
     printf '%s: %s\n' "${0##*/}" "$*" >&2
@@ -11,8 +13,6 @@ REPO_ROOT=$(cd -- "$SCRIPT_DIR/.." && pwd)
 PROFILES_DIR="$REPO_ROOT/config/profiles"
 DEPLOYMENTS_DIR="$REPO_ROOT/config/deployments"
 
-# Every engine and the gateway run from the repository's own runtime. It is a
-# fact of this checkout, not of a model or a deployment, so it is stated once.
 VLLM_PYTHON="$REPO_ROOT/.venv/bin/python"
 
 valid_name() {
@@ -23,16 +23,25 @@ positive_integer() {
     [[ "$1" =~ ^[1-9][0-9]*$ ]]
 }
 
-# Engine options the launcher sets itself. Neither a profile's engine arguments
-# nor a caller's extra arguments may restate one: each has exactly one source,
-# and the API key must never reach a command line, because /proc/<pid>/cmdline
+option_key() {
+    local raw=${1%%=*} prefix rest=""
+    if [[ "$raw" == *.* ]]; then
+        prefix=${raw%%.*}
+        rest=.${raw#*.}
+    else
+        prefix=$raw
+    fi
+    printf '%s%s\n' "${prefix//_/-}" "$rest"
+}
+
+# Engine options owned by the launcher itself. Neither VLLM_ARGS nor --extra-arg
+# may restate them, and VLLM_API_KEY never enters argv because /proc/<pid>/cmdline
 # is world-readable on a shared host.
 refuse_launcher_options() {  # <where> <engine-arg>...
     local where=$1 token name
     shift
     for token in "$@"; do
-        name=${token%%=*}
-        name=${name//_/-}  # vLLM accepts --max_model_len for --max-model-len
+        name=$(option_key "$token")
         case $name in
             --model | --served-model-name | --host | --port | --api-key | \
             --runner | --convert | --tensor-parallel-size | -tp | \
@@ -42,16 +51,55 @@ refuse_launcher_options() {  # <where> <engine-arg>...
     done
 }
 
-# load_profile <name>: source config/profiles/<name>.conf and validate it.
-# Profiles are trusted shell configuration maintained with this repository.
+# Merge profile VLLM_ARGS with --extra-arg overrides, dropping earlier groups
+# whose option key is overridden later so vLLM emits no duplicate-key warnings.
+merge_engine_args() {
+    ENGINE_ARGS=()
+    (($# > 0)) || return 0
+    local tokens=("$@") keys=() starts=() lengths=()
+    local i=0 n=$# j key len superseded
+    while ((i < n)); do
+        if [[ "${tokens[i]}" =~ ^--?[A-Za-z] ]]; then
+            key=$(option_key "${tokens[i]}")
+            starts+=("$i")
+            keys+=("$key")
+            len=1
+            if [[ "${tokens[i]}" != *=* ]]; then
+                while ((i + len < n)) && [[ ! "${tokens[i + len]}" =~ ^--?[A-Za-z] ]]; do
+                    ((len += 1))
+                done
+            fi
+            lengths+=("$len")
+            ((i += len))
+        else
+            starts+=("$i")
+            keys+=("")
+            lengths+=("1")
+            ((i += 1))
+        fi
+    done
+    for ((i = 0; i < ${#keys[@]}; i++)); do
+        superseded=0
+        if [[ -n "${keys[i]}" ]]; then
+            for ((j = i + 1; j < ${#keys[@]}; j++)); do
+                if [[ "${keys[j]}" == "${keys[i]}" ]]; then
+                    superseded=1
+                    break
+                fi
+            done
+        fi
+        if ((superseded == 0)); then
+            ENGINE_ARGS+=("${tokens[@]:starts[i]:lengths[i]}")
+        fi
+    done
+}
+
 load_profile() {
     local name=$1 key declaration
     valid_name "$name" || fail "profile name is empty or invalid: $name"
     PROFILE="$PROFILES_DIR/$name.conf"
     [[ -r "$PROFILE" ]] || fail "profile is not readable: $PROFILE"
 
-    # The profile is the authority for these names. Clearing them first keeps an
-    # inherited value from silently satisfying a required-value check.
     unset VLLM_MODEL_PATH VLLM_SERVED_MODEL_NAME VLLM_TASK \
           VLLM_TENSOR_PARALLEL_SIZE VLLM_MAX_MODEL_LEN \
           VLLM_RELEASE_DATE VLLM_KNOWLEDGE_CUTOFF VLLM_NOTE VLLM_ARGS
@@ -75,9 +123,6 @@ load_profile() {
     refuse_launcher_options "VLLM_ARGS in $PROFILE" "${VLLM_ARGS[@]}"
 }
 
-# load_deployment: source the shared deployment's configuration. The selector
-# config/deployments/active names it; VLLM_DEPLOYMENT in the environment
-# overrides the selector, so a candidate can boot without rewriting it.
 load_deployment() {
     local selector="$DEPLOYMENTS_DIR/active" id
     if [[ -n "${VLLM_DEPLOYMENT:-}" ]]; then
@@ -91,14 +136,10 @@ load_deployment() {
     [[ -r "$DEPLOYMENT" ]] || fail "deployment is not readable: $DEPLOYMENT"
 
     unset VLLM_PROFILE VLLM_PORT VLLM_GPUS VLLM_CPU_CORES VLLM_CPU_AFFINITY \
-          VLLM_NUMA_NODES VLLM_LAUNCH_ARGS VLLM_GATEWAY_REASONING_EFFORT_ALIAS
+          VLLM_NUMA_NODES VLLM_LAUNCH_ARGS
     # shellcheck source=/dev/null
     source "$DEPLOYMENT"
 
-    # Every deployment script needs the port, so it is validated once here: the
-    # engine binds it, the gateway proxies to it and answers on the next one, and
-    # both health probes default from it. The upper bound is 65534 so that the
-    # gateway's port is a port too.
     positive_integer "${VLLM_PORT:-}" && ((VLLM_PORT < 65535)) || \
         fail "VLLM_PORT must be a TCP port below 65535 in $DEPLOYMENT, got: ${VLLM_PORT:-}"
 }

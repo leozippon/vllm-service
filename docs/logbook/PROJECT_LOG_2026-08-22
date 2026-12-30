@@ -1,0 +1,77 @@
+# Project Log 2026-08-22
+
+### Phase 1：显式 KV 池；拒绝 max-num-seqs 32（accepted / rejected）
+
+- 动机：内存 profiler 按 CUDA graph 的**估计值** 1.99 GiB/rank 扣减，而实际只用 0.42 GiB，这段差额被扣住不给 KV 池。
+- 变更：用显式 `--kv-cache-memory-bytes 27000000000` 取代隐式的 gpu-memory-utilization 比例。取值刻意落在引擎自己给出的变更后锚点 28,480,849,408 之下，保留约 1.5 GiB 余量——池子过大不是在启动时失败，而是在 CUDA graph capture 时失败。
+- 证据/结果：GPU KV 724,163 → 807,188 tokens，262,144 满长并发 2.76× → 3.08×。精度影响恰好为零：对 BF16 参考的 teacher-forced logprob drift 0.000000，40,429 个位置 0 次 argmax flip，而该仪器的噪声底由同 boot 与跨 boot 重复实测为零。aggregate 吞吐与基线相差 0.03%，10 项 API conformance 全过。稳态 3.2 核、约 41 GiB charged working set，CPU throttle 与 cgroup memory event 均为零。`eval/PHASE1_RESULTS.md`。
+- 同期拒绝：`--max-num-seqs 32` 配显式 `cudagraph_capture_sizes` 列表。它不带来任何额外容量（KV token 与并发一字未变），却花掉 2.1% aggregate 吞吐和 18% 的短 prompt TTFT p95，并且改变 torch.compile hash——单是一次重编译就让 tier-1 精度移动约 0.57 mean / 2.8 pp，这本身会污染后续所有比较。
+- 决定/回滚：接受显式字节数，拒绝 maxseq/capture-list 组合。回滚即删除该行。
+
+### Phase 2：KV 池回退；拒绝三条精度分支（accepted / rejected）
+
+- 事故与动机：`27000000000` 比引擎自己的“完全利用显存”锚点 26,055,386,624 高出 944 MB，超额占用设备。它在自己那次启动上活了下来，却在后来一次启动上以 `EngineDeadError` 杀死引擎——一次约 956 MiB 的分配正好撞上 peak activation。关键教训是失败点不在启动：过大的 KV 池在 CUDA graph capture 阶段才失败，所以一次“看起来成功”的启动完全不能证明这个值是安全的。
+- 变更：降到 `26000000000`，取回约 1 GiB 设备余量。
+- 证据/结果：容量 777,975 KV tokens / 2.97× 满长并发（不安全值为 807,188 / 3.08×）；负载差异不可测（aggregate +0.80%，long E2E p50 −1.85%，其余在噪声内）；对 BF16 参考的 drift 仍是 0.000000 / 0 flips，conformance 10/10。`eval/PHASE2_RESULTS.md`、`eval/PHASE2_RECOMMENDATION.md`（当时名为 `FINAL_CONFIG.md`）。
+- 拒绝 `fp8_per_token_head`（TRITON_ATTN）：它兑现了预测的 5.35× 容量，动态 per-token-head 定标完全不需要校准，也不产生任何 scale 警告——按精度它是好的。但它强制 TRITON_ATTN，而短 prompt TTFT p95 从 0.59 s 炸到 **6.97 s**，aggregate −3.5%、long TPOT +4.0%。**按性能拒绝，不是按精度拒绝**。
+- 拒绝 `int8_per_token_head`：deep tier 上是所有量化选项里最准的（2.08 pp），容量与上者相同，但最慢：aggregate −4.8%、long TPOT +5.5%、短 TTFT p95 6.06 s。
+- 拒绝 MTP（k=2）：在目标并发 4–8 上实测 aggregate −0.57%、long TPOT p50 **+7.2%**，与历史上并发 3 时记录的 +33.8% **符号相反**。接受率本身是健康的（整体 72.8%，每 draft 1.456 个 token，深度 1/2 为 81.5%/64.1%）——speculation 在 batch 8 上就是不划算。它另外吃掉 9% 容量，`min_p` 与 `logit_bias` 返回 400（conformance 8/10），还暴露一个未解释的缺陷：MTP + `prompt_logprobs` 在 30 篇 teacher-forced 重放文档里有 6 篇（198–466 prompt tokens）出现 86–100% 的 top-1 不一致与 9–12.5 nats 的散度，其余 24 篇正常。设计原本要求把 `min_p`/`logit_bias` 的破坏作为一个取舍抛给用户；既然没有任何收益可换，就没有需要问的问题。
+- 一条被测量推翻的 Phase 1 结论：TRITON_ATTN 的门禁是对着一个被污染的对照打的——那个对照同时带着已被单独拒绝的 `--max-num-seqs 32`。对着真正上线的配置重测，TRITON_ATTN 没有 decode 收益（long TPOT p50 +0.67%，在噪声内），还要花 1.67% aggregate、13.9% long TTFT p95、18.9% 短 E2E p95。整条 per-token-head 分支一直在付一笔门禁替它掩盖掉的 kernel 税。
+- 决定/回滚：回到 `26000000000`；三条分支均不上线，测量数据保留以免重跑。
+
+### `/dev/shm` KV offload 区域泄漏与回收（accepted）
+
+- 事故：vLLM 只在 `SharedOffloadRegion.cleanup()` 里 unlink `/dev/shm/vllm_offload_<engine-id>.mmap`，被 SIGTERM 的引擎永远走不到那里，因此每次重启都泄漏一个 34.32 GB 的区域。累计 8 个孤儿达到 **274.6 GB**，填满 252 GB 的 `/dev/shm`，把 NUMA node 1 的可用内存压到 2 GB，并导致一次启动被主机 OOM 杀掉。
+- 变更：`run-vllm` 在分配新区域之前清扫孤儿。只有同时被证明“属于我们”（普通文件、名字匹配 `vllm_offload_*.mmap`、属主是本进程有效 UID；vLLM 以 0600 创建区域，`/dev/shm` 是 sticky 的，内核本身也拦着）和“无人使用”（读 `/proc/<pid>/fd` 与 `/proc/<pid>/maps`，没有任何活进程持有其描述符或映射）才会删除。证明不了的一律原样留下，回收失败绝不阻止引擎服务。
+- 证据/结果：对着在跑的引擎验证——它自己的区域被正确留下，引擎保持健康。测试用真实文件与真实持有进程驱动真实脚本，覆盖描述符与仅映射两条存活路径。
+- 决定/回滚：接受。此前的做法是人工精确记录 mmap 再重启，现在这件事在每次启动自动完成。
+
+### 入口脚本前言合并；`--api-key` 实现后被推翻（accepted / reverted）
+
+- 动机：`run-vllm` 与 `run-gateway` 各带约 20 行几乎相同的前言，而这个分歧已经造成了缺陷：只有 `run-gateway` 在 source profile 之前清掉继承值，所以一个继承来的 `VLLM_SERVED_MODEL_NAME` 能悄悄满足 `run-vllm` 的“必须在 profile 里”检查。
+- 变更：两者共用 `scripts/_profile.sh`，由它解析 active profile 并清掉 profile 拥有的每一个名字。`VLLM_GPUS` 过去被校验却从不使用，现在成为 `CUDA_VISIBLE_DEVICES` 的来源（`VLLM_RUNTIME_ENV` 里显式给出的仍然优先，因此当日行为逐字节不变）。host check 的注释不再声称 `free -h` 会失败。
+- **实现后被测量推翻**：审计给出的“一行高价值修复”是把 `VLLM_API_KEY` 作为 `--api-key` 传给 vLLM，理由是当前只靠 vLLM 的环境变量默认值鉴权。照做之后测量发现，这台 47 租户主机上 `/proc/<pid>/cmdline` 全局可读，而且 vLLM 会把解析后的参数回显进 journal——这个 flag 会把生产凭据公开给机器上每一个用户。因此**实现、测量、回退**：改为由一个测试钉住密钥永不出现在命令行，并由就绪门禁在每次启动断言未认证请求确实被拒绝。审计提出的风险是真的，它给的修复不是。
+- 证据/结果：重启 `vllm.service` 验证，引擎按真实 profile 起来，未认证 `/v1/models` 401、带凭据 200。新测试把两个脚本当作真实进程对着一次性目录树运行。
+
+### 让 `vllm.service` 有真正的加载状态，让 watchdog 说实话（accepted）
+
+- 动机：systemd 里根本没有“引擎正在加载”这个状态。`Type=simple` 让 unit 从多分钟模型加载的第一秒起就是 active，`TimeoutStartSec` 因此是惰性的，watchdog 的 `activating` 跳过分支永远不可达。watchdog 只能靠 15 个周期的阈值撑住冷启动；而因为 `systemctl restart` 对一个正在加载的 unit 总是成功，它每分钟重置自己的计数器并退出 0——**一个永远不服务的系统每分钟报告一次成功**，直接违反 Failure Principle。
+- 变更：`scripts/wait-ready` 作为 `ExecStartPost` 阻塞到服务器应答 `/health`，unit 因此在 activating/start-post 里停留整个加载过程，上界是 `TimeoutStartSec=20min`。它每轮检查 `$MAINPID`（systemd 在主进程死后仍停在 start-post，没有这个检查，一次崩掉的加载会把自己的重启拖满整个启动超时），并断言未认证的 `/v1/models` 被拒绝——这正是让 `run-vllm` 那个 `VLLM_API_KEY` 检查有意义、又不必把密钥放到全局可读命令行上的办法。两个长驻 unit 加 `StartLimitIntervalSec`/`StartLimitBurst` 让限流器真正可达：`RestartSec=5s` 的间隔对管理器默认的 10s/5 太宽，致命故障会永远重启而不进入 failed。恢复动作是 `systemctl --user reset-failed` 后 `start`。watchdog 阈值 15 → 3（现在只需要给运行中的引擎去抖），防御性读取计数器，用 `--no-block` 重启以免 10 分钟的 stop 拖住 gateway 探测，并对任何失败探测返回非零——包括那些重启成功的：重启是干预，不是健康。
+- 证据/结果：实测一次冷加载中 unit 在 activating/start-post 停留 2m26s，只有引擎真的服务时才进入 active；同一窗口内手工运行 watchdog 打印 `backend skip (activating)`、以 0 退出且计数器未动；就绪门禁对健康引擎 35 ms 退出 0。`.env.example` 同步为实际默认值。
+
+### 拒绝 prompt-logprob 请求（accepted）
+
+- 事故：一次普通的、已认证的请求带上 `prompt_logprobs`，让引擎跳过 prefix cache、按 8192 token 分块重新 prefill 整个 prompt，并物化一个 8192 × 248,320 的 logits 张量；设备内存耗尽，引擎被终止，systemd 重启了服务。这发生在研究开始时，是一次意外，不是攻击。
+- 变更：gateway 以 OpenAI 形状的 400 拒绝，说明拒绝了什么、为什么；不改写任何响应体，且拒绝发生在取得槽位之前。`echo` 一并覆盖，因为 vLLM 由它推导 prompt logprobs：chat completions 的 `top_logprobs` 默认 0 而不是 null，因此总会请求；completions 的 `logprobs` 默认 null，只有客户端设了才请求——后一种情况仍是 200，`echo` 在那里无害。原始字节预过滤让普通流量不必为一次 JSON 往返买单。
+- 决定/回滚：这是真实的能力削减，如实记录：gateway 上没有 prompt logprobs。需要它的测量工作直接访问引擎自己的 loopback 端口，harness 也据此把 teacher forcing 的 prompt 长度在客户端封顶。
+
+### Phase 3：复现、校准问题，与被推翻的短 TTFT p95 结论（accepted 结论，未改生产）
+
+- 动机：Phase 2 把 FlashInfer + `fp8_e4m3` 标为测过的最快、容量最高的配置，却按“不得有未校准 scale 警告”这条硬线、以及 short TTFT p95 +121% 拒绝了它。两个理由都需要复核。
+- 复现：候选与对照在三次启动上复现到 aggregate 0.07–0.12%、long TPOT p50 0.20–0.32%，比 Phase 1 假定的噪声底紧十倍。
+- **short TTFT p95 不是统计量**：同一启动、同一配置的两次运行相差 20.9%，配置内跨度 21–58%。n≈102 时 p95 是第 97 大的样本，由碰巧排在一次分块长 prefill 后面的两三个请求决定。Phase 2 那个“+121%”从来不曾脱离噪声。把重复运行汇总（n=279–306）之后，FP8 反而拥有所有配置里**最快的中位首 token**（p50 −0.132 s），代价是 p90 +0.074 s；而短对话真正等的是整条回复：FP8 每 token 快 5.13 ms，256 token 的回复端到端**快 1.30 s**，约为首 token 代价的 19 倍。
+- **深上下文漂移是 kernel 效应而不是精度效应**：以生产 FLASH_ATTN 引擎为共同参照，BF16 的 FlashInfer 对照是 2.10 pp argmax flip，FP8 是 **0.79 pp**——换 attention kernel 比把 KV 量化到 FP8 移动得更多。needle grid 100/100（含 250k 处 25/25），且没有随深度增长的饱和特征：最深的一档反而最干净。
+- 另一处记录更正：Phase 1/2 报告的 deep tier 非确定性是 **FLASH_ATTN 的属性**，不是仪器的属性。在 FlashInfer 上该 tier 跨启动 100% 精确为零。把 0.26 pp 当作“仪器噪声底”会白白报废一个在另一个 backend 上完全精确的 tier。
+- 拒绝 `--calculate-kv-scales`（无效）：对本架构，它在任何层被构造之前就被 hybrid 模型钩子关掉（48 个 GDN 层），产生的引擎配置与不加它逐字节相同，警告一字未变。更值得记的陷阱是：在**非** hybrid 模型上，它会取第一次真实前向的单批 amax、随即自我关闭，而因为该警告只在 `not calculate_kv_scales` 分支发出，它会在完全没有改善精度的情况下**让警告消失**——伸手去拿这个 flag 是买静音，不是买校准。没有为它花一次负载运行：把一个 no-op 测两遍是充数，不是证据。
+- 不可能项 `fp8_e5m2` 差分探针：引擎直接拒绝该配置（`fp8_e5m2 kv-cache is not supported with fp8 checkpoints`），e5m2 KV 只在 checkpoint 带 `kv_cache_scheme` 时允许，本厂商 block-FP8 checkpoint 没有。启动失败被 harness 捕获，自动恢复 known-good profile 并复验健康，服务未曾中断。
+- 评估后不做的离线校准：`llmcompressor`/`modelopt` 未安装且无网络出口；自制校准需要 27.8 B 模型常驻并在 16 个 full-attention 层挂 forward hook，跑不进生产服务形状；结果还要写回 30 GB 厂商 checkpoint，把仓库刻意原样运行的厂商产物 fork 掉。上游对 hybrid recurrent 模型的这套做法本身也持否定态度。
+- 决定：不单方面采用 FP8，生产留在 BF16，把判断交给用户；但把 Phase 2 的两条拒绝理由分别改判为“该统计量不可测量”和“可在证据上豁免”，并明确指出还缺两件事：自由生成的推理正确性，以及长 decode 驻留后的精度。`eval/PHASE3_CALIBRATION.md`、`eval/PHASE3_RESULTS.md`。
+
+### 评测工具入库（accepted，修订「不内嵌」决定）
+
+- 动机：`eval_suite.py` 是 LOGBOOK 全部调优决定与 Phase 1–3 研究的唯一可复现基础，却没有版本控制，所在文件系统已用到 86%，丢失即失去在产配置的审计链。
+- 变更：把 `/Data2/lzp/vllm-eval/eval_suite.py` 逐字节导入 `eval/eval_suite.py`，不重构、不做模型无关化（模型无关化留到待定研究结束之后，以免改动 corpus 或 prompt 使既有 reference 失效）。把只存在于 home 目录的研究决定文档一并导入 `eval/`，按仓库命名约定改为 UPPER_SNAKE_CASE。`.gitignore` 增加 `eval/results/` 与 `eval/corpus/`。未改 `scripts/`、`systemd/`、`config/`、`gateway.py`、`tests/`、`.env.example`，未重启任何服务。
+- 证据/结果：六个文件 `cmp` 全部与来源逐字节一致，`eval_suite.py` SHA-256 `5d79086cbc32f75040c6075e502416d404680047d4708ea4b46cabe913cce139`；用部署 profile 的 Python 3.11.15 `py_compile` 通过，仓库副本 `self-check` 离线自检通过；`unittest discover` 36 项通过。
+- 决定/回滚：修订 2026-08-21「接受为工作树外评测工具；本仓库不内嵌评测生成物」——生成物（results、corpus）仍留在树外并按路径引用，工具本身是代码，入库。`/Data2/lzp/vllm-eval/` 的工作副本不动，仍是研究实际运行位置。原始 study 目录下的逐 cell 工作笔记与两份 incident 记录未入库，其结论已在 phase 文档中。
+
+### 测量规则成文（accepted）
+
+- 动机：Phase 1–3 产生的“怎样才算诚实地测量这个服务”的知识没有任何持久去处：匹配 compile hash 的对照要求、每个指标实测的噪声底、哪些数根本不是统计量、精度底属于哪个 backend、那次要掉一条引擎命的 `prompt_logprobs` 危险、每个 tier 能分辨什么，以及没有任何 phase 关闭的两个缺口。写下来，正是为了让已经犯过的那两次昂贵错误——对着被污染的对照打门禁、用单次 p95 做拒绝——不再重演。
+- 变更：新增 `MEASUREMENT.md`。phase 文档仍是证据，本日志仍是历史，README 只得到一个指针，不复述任何数字。
+- 决定/回滚：接受为常设规则。纯文档变更，未改脚本、unit、profile 或 gateway，未重启服务。
+
+### 保留 BF16 参考推理轨迹（accepted）
+
+- 动机：trace-replay 精度 tier 靠一次性在 BF16 参考配置上生成的推理轨迹给候选打分。harness 本身就把它们标为“只生成一次”，它们与某个 stack 状态绑定：venv、vLLM build 或生产精度一变，重新生成就会得到不同的参考，并终结与既有分数的可比性。唯一副本原本在即将被清理的研究输出目录里。
+- 变更：91 KB，作为 fixture 入 `eval/reference/`。这是未来测量的参考**输入**而不是测量结果，因此不推翻“评测生成物不入库”的决定。
+- 证据/结果：sha256 `4d6c774bb1312338d10f38b03e948e76bef632a155fc0551dd29deec849fc746`。

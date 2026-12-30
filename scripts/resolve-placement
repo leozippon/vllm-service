@@ -1,26 +1,10 @@
 #!/usr/bin/env bash
-# Derive CPU and NUMA placement for a GPU set from this host's own topology.
+# Derive CPU and NUMA placement for a GPU set from host sysfs topology.
 #
 #   usage: resolve-placement <gpu-list> [<cpu-cores>]   ->  "<numa-node> <cpu-list>"
-#
-# A configuration written on one machine must not carry another machine's
-# core numbering, because the wrong binding fails silently: a wrong node costs
-# cross-socket memory bandwidth for the life of the engine and nothing
-# reports it. The GPU set is the one placement fact a caller states, and both
-# the NUMA node and the CPU pool follow from it through sysfs.
-#
-# The core count is never derived. It is a policy fact -- how much of that node
-# a deployment may take on a shared host -- not a topology fact, and deriving it
-# would be guessing. Given a count, the CPU list is the node's first N CPUs,
-# itself a policy choice that is right on this host; setting VLLM_NUMA_NODES and
-# VLLM_CPU_AFFINITY in a deployment bypasses the derivation where it is not.
-# Without a count the CPU list is the whole node.
-#
-# Where the topology cannot be trusted this fails rather than guessing.
-# VLLM_SYSFS_ROOT overrides the sysfs root; it exists so the tests can present a
-# synthetic topology instead of this machine's.
 
-set -eu
+set -euo pipefail
+export LC_ALL=C
 
 SYSFS="${VLLM_SYSFS_ROOT:-/sys}"
 
@@ -35,14 +19,9 @@ cores=${2-}
 [[ $# == 1 || "$cores" =~ ^[1-9][0-9]*$ ]] || \
     fail "CPU core count must be a positive integer, got: $cores"
 
-# CUDA numbers devices by PCI bus id only under CUDA_DEVICE_ORDER=PCI_BUS_ID.
-# Without it the indices in the GPU list need not name the devices found here.
 [[ "${CUDA_DEVICE_ORDER:-}" == PCI_BUS_ID ]] || \
     fail "CUDA_DEVICE_ORDER must be PCI_BUS_ID before placement can be derived from a GPU index"
 
-# The devices bound to the nvidia driver, in PCI bus order -- exactly the order
-# CUDA_DEVICE_ORDER=PCI_BUS_ID gives, so a device's position here is the index
-# the GPU list uses.
 shopt -s nullglob
 devices=("$SYSFS"/bus/pci/drivers/nvidia/*:*:*.*)
 shopt -u nullglob
@@ -82,8 +61,6 @@ done
 ((${#cpus[@]} == cores)) || fail \
     "NUMA node $node has ${#cpus[@]} CPUs, fewer than the $cores requested"
 
-# Re-compact consecutive CPUs, so a derived binding is the same string a
-# hand-written one would have been.
 ranges=()
 start=${cpus[0]}
 prev=$start

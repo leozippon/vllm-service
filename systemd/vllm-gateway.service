@@ -8,6 +8,7 @@ StartLimitBurst=5
 
 [Service]
 WorkingDirectory=/Data/lzp/vllm-service
+Environment=PYTHONDONTWRITEBYTECODE=1
 EnvironmentFile=/Data/lzp/vllm-service/.env
 ExecStart=/Data/lzp/vllm-service/scripts/run-gateway
 Restart=always

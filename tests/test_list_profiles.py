@@ -1,4 +1,4 @@
-"""The profile listing: what it reports, and that it never reports a broken profile."""
+"""Profile catalog JSON listing and fail-fast validation on broken profiles."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 
 from _repo import Repo
 
@@ -17,14 +18,16 @@ class ListProfilesTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.repo = Repo(Path(self._tmp.name))
 
-    def run_listing(self) -> subprocess.CompletedProcess:
+    def run_listing(self) -> subprocess.CompletedProcess[str]:
         return self.repo.run("list-profiles")
 
     def test_every_profile_is_listed_with_its_facts(self) -> None:
         (self.repo.model / "extra.safetensors").write_bytes(b"\0" * 23)
         (self.repo.model / "config.json").write_text("{}", encoding="utf-8")
         self.repo.write_profile(
-            name="other", VLLM_TASK="embed", VLLM_KNOWLEDGE_CUTOFF="2025-12",
+            name="other",
+            VLLM_TASK="embed",
+            VLLM_KNOWLEDGE_CUTOFF="2025-12",
             VLLM_NOTE='quotes " and \\ survive',
         )
         result = self.run_listing()
@@ -61,9 +64,11 @@ class ListProfilesTests(unittest.TestCase):
         )
 
     def test_a_broken_profile_fails_the_whole_listing(self) -> None:
-        cases = {
+        cases: dict[str, dict[str, Any]] = {
             "VLLM_RELEASE_DATE is required in": dict(VLLM_RELEASE_DATE=None),
-            "no safetensors weights in": dict(VLLM_MODEL_PATH=str(self.repo.root / "scripts")),
+            "no safetensors weights in": dict(
+                VLLM_MODEL_PATH=str(self.repo.root / "scripts")
+            ),
         }
         for message, overrides in cases.items():
             with self.subTest(message=message):

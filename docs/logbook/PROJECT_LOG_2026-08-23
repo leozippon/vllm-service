@@ -1,0 +1,78 @@
+# Project Log 2026-08-23
+
+### Phase 4 与采用 FP8 KV cache（accepted）
+
+- 动机：Phase 3 之后剩下的是一个纯残余风险判断，而它依赖的两件事——自由生成的推理正确性、长 decode 驻留之后的精度——在此前任何 phase 都没有被测过。用户的第一优先级是不让推理能力退化，这种量级的变更不能建立在冒烟测试上。
+- 变更：`--kv-cache-dtype auto` → `--kv-cache-dtype fp8_e4m3`（该 dtype 直接选中 FlashInfer backend），并**移除** `--kv-cache-memory-bytes`：Phase 3 与 Phase 4 里每一次 FP8 启动都是引擎按 0.92 自行定尺寸的，把 FP8 与更大的显式池配对从未被测量，不能未经测试就上线。profile 其余部分逐字节未变。
+- 容量与性能：GPU KV 777,975 → **1,358,930** tokens，262,144 满长并发 2.97× → **5.18×**，“并发 ≥ 4 且保持原生上下文”这条要求由此在满长上就成立；aggregate 吞吐 +7.7%（Phase 3 独立测得 +6.6%），long TPOT −14.2%（一次 3,000 token 的 `xhigh` 推理轮次快 17.2 s），长请求端到端每轮 −13.3 s、四轮 agent 会话 −53 s，短对话每轮端到端 −1.30 s，同负载下 KV 压力 37% → 24%。唯一的长边回归是 long TTFT p95 +2.29 s。
+- 自由生成推理正确性，N=402 配对：252 条 MMLU-Pro 分层覆盖全部 14 个 category，150 条 level ≥ 3 的 MATH-500；greedy、固定 seed、相同 prompt 与顺序、`reasoning_effort: xhigh`，配对 McNemar 精确检验。达成灵敏度为 80% power 下可检出 **3.4 pp**。生产 81.34%，FP8 82.84%，p = 0.308，95% CI [−1.12, +3.73] pp；对着同 kernel 的 BF16 对照则是 −0.25 pp，p = 1.000。
+- **零假设臂是这一节的关键**：把生产配置对着它自己重启一次再跑，402 题里 25 题不一致、摆动 +0.75 pp；换成 FP8 是 24 题不一致、+1.49 pp——比零假设臂**更少**的不一致项，方向与幅度相同。并发 32 下的自由 greedy 生成本来就在约 6% 的题目层面上是混沌的，FP8 没有往上加。
+- 长 decode 驻留（此前从未测过）：每题生成约 9,591–10,410 token 的账本任务，逐步精确模算并按 (题, 步) 配对。FP8 在全部 **1,040** 个步骤和全部 **128** 次长程自回忆（内容只存在于 decode 写入的 KV 里）上全对，与生产完全一致，把 FP8 引起的深 decode 步骤错误率单侧 95% 上界压到 **0.38 pp**。整个矩阵里唯一出过账本错误的配置是 **FlashInfer + 普通 BF16 KV**，不是 FP8。
+- greedy 分歧：并发 1 下引擎跨重启逐 token 可复现（24/24 相同，21,018 个比较 token 零分歧），因此任何分歧都可归因。FP8 对生成轨迹的扰动不比在相同 BF16 精度下换 attention kernel 更大（首次分歧中位 46 vs 48 token），且其风险不随 decode 位置上升——那正是“累积驻留误差”必须留下的特征。
+- 上线后核验：146 s 恢复健康，NRestarts=0；engine `/health` 与 `/v1/models` 200，gateway live 200，一次经 gateway 的 `xhigh` 端到端补全 finish_reason stop 且答案正确；`num_preemptions_total` 0；`/dev/shm` 252 GB 中用 32 GB、一个活的 offload 区域；cgroup 42.9 GiB，`nr_throttled` 0/1,856 periods，`memory.events` 全零。
+- 残余与未覆盖，如实记录：未校准的 `k_scale = v_scale = 1.0` 警告仍在，Phase 3 已确认在本 build 与本 checkpoint 上无法用任何可用手段清除——`--calculate-kv-scales` 对 hybrid 模型被强制关闭，checkpoint 不带 KV scale 张量，FlashInfer 路径上不存在任何动态定标的 FP8 dtype，e5m2 对 fp8 checkpoint 被拒绝。在浮点格式上 scale 1.0 是**恒等**定标，代价是动态范围余量而不是相对精度，而且 query 从未被量化（`prefill=bf16, decode=bf16`）；本次未发现它的任何行为后果。未覆盖：agentic 多轮编码（本机没有可评分的参考数据，只经由未评分的分歧探针间接覆盖）、任何小于约 3 pp 的变化、以及持续数小时的生产流量（本次最长的连续 FP8 负载是并发 32 下约 35 分钟的正确性运行，零错误）。
+- 证据：`~/vllm-study-results/p4/`，设计与功效计算在第一次比较运行**之前**冻结。四次启动、十二次运行、4,824 次评分自由生成、390 万生成 token，零请求错误。
+- 回滚：一行加一次重启——把 `--kv-cache-dtype auto` 放回并恢复 `--kv-cache-memory-bytes 26000000000`，然后重启 `vllm.service`。变更前的 profile 副本在 `~/rollback/engine-phase4-20260823T034829Z/`。
+
+### `VLLM_DEPLOYMENT` 覆盖 active selector（accepted）
+
+- 动机：研究要启动候选 profile，此前只能覆写生产 selector 或覆写生产 profile 本身。
+- 变更：selector 仍是默认值，环境里的 `VLLM_DEPLOYMENT` 优先。该名字刻意不在共享前言的 unset 列表里——与 profile 自己拥有的名字不同，它按设计就是从环境来的。
+- 证据/结果：今天行为逐字节不变，因为没有任何地方设置它。它同时是将来做 per-instance unit 的挂点：所有入口脚本都经同一段前言解析 profile，因此不需要再改其中任何一个。
+
+### 端口在 profile 里声明一次（accepted）
+
+- 动机：8010/8011 这一对被写在 profile、`run-gateway`、`wait-ready`、`health-watchdog` 和 `.env.example` 五处。一个不声明自己端口的 profile 无法被复制到 8010 已被占用的机器上——本机就有其他租户占着 8000、8001、8020、8030、8040、8050、8060——而 `.env` 覆盖是按 unit 加载的，能扩展到“另一台机器”，扩展不到“第二个实例”。
+- 变更：profile 声明 `VLLM_PORT`；引擎绑定它，gateway 在下一个端口应答并代理到它，两个健康探测都从它派生。`--port` 离开 `VLLM_ARGS`，五处默认值收敛到一处，在共享前言里校验一次。`wait-ready` 与 `health-watchdog` 也改为 source 那段前言，因此一个不可读的 profile 会让启动失败、让 watchdog 这一轮判为不健康——这是诚实的结果：那时没有任何东西能说出这个部署应该在哪里应答。
+- 证据/结果：整组一次落地是刻意的——在仍有消费者硬编码 8010 的情况下先从 `VLLM_ARGS` 移除 `--port`，会在完整模型加载之后才失败，而门禁在轮询一个没人绑定的端口。变更成为 load-bearing 之前先验证：`run-vllm` 与 `run-gateway` 用生产 profile 的值经记录器 dry-run，产出 `--port 8010` / `--port 8011`、upstream `http://127.0.0.1:8010`、numactl 绑定 48-63；真实的 `wait-ready` 与 `health-watchdog` 对着在跑的服务运行，都派生出 8010/8011 并报告健康。43 项测试通过。
+
+### CPU 与 NUMA 放置由 GPU 集合推导（accepted）
+
+- 动机：`VLLM_CPU_AFFINITY` 与 `VLLM_NUMA_NODES` 是按本机拓扑手算的，也是 deployment profile 里唯一一处换台机器就会**静默出错**的东西：错误的 node 会在这个部署的整个生命周期里付跨 socket 内存带宽的代价，而没有任何东西会报告它。
+- 变更：GPU 集合是操作者唯一需要陈述的放置事实，node 与 CPU 池现在都由它经 sysfs 推导，得到的绑定写进启动记录。核数仍显式保留为 `VLLM_CPU_CORES`——那是策略（这个部署在共享主机上可以占用该 node 多少），不是拓扑，推导它等于猜。同时设置 `VLLM_NUMA_NODES` 与 `VLLM_CPU_AFFINITY` 仍可绕过推导，这是给“该 node 的前 N 个 CPU 不归我们”的主机准备的答案。profile 也因此丢掉了 `CUDA_VISIBLE_DEVICES` 条目，它只是复述了 `run-vllm` 已经导出的 `VLLM_GPUS`。
+- 不可信的拓扑一律失败而不猜：GPU 跨两个 NUMA node、设备报告 `numa_node = -1`、node 的 CPU 数少于请求、GPU 索引越界，以及 `CUDA_DEVICE_ORDER` 不是 `PCI_BUS_ID`（那时索引根本不指这些设备）。
+- 证据/结果：验收条件被精确满足——本机 GPU 6,7 解析为 node 1 与 48-63，与它替换掉的值逐字节相同。对着真实 sysfs 验证，并用生产 profile 经记录器 dry-run `run-vllm`，其 `Cpus_allowed_list` 为 48-63。失败路径也对着真实拓扑走了一遍：GPU 3,4 跨 node 0 与 1，GPU 8 不存在，200 核放不进 node 1。
+
+### 拒绝主机未授予的 GPU（accepted）
+
+- 动机：这台机器八块 GPU 里有六块跑着其他租户 25–33 GiB 的负载，而在此之前，唯一挡住本服务碰它们的东西是一个 profile 里写对了的常量。把 CPU 与 NUMA 放置也从同一个常量推导出来之后，一个笔误的代价变大了：错的 GPU 集合现在还会连带放错 CPU 与内存。
+- 变更：`.env` 里的 `VLLM_HOST_GPUS` 陈述这台机器给了本服务哪些 GPU，`run-vllm` 在任何东西对该集合动手之前拒绝集合之外的任何 GPU。不设置即不限制，那是自有整机时正确的默认。没有启发式，没有误报；按整数索引成员判断，因此允许列表 10,11 不会放行 GPU 1。
+- 证据/结果：用生产 profile 加本机允许列表 dry-run 验证：6,7 解析为 node 1 / 48-63 并继续；一个要 0,1 的 profile 以 `GPU 0 is not in VLLM_HOST_GPUS (6,7)` 失败。
+
+### reasoning-effort alias 随 deployment 配置（accepted）
+
+- 动机：`gateway.py` 把 `reasoning_effort` 的 `high` 映射到 `xhigh`，是一个编译进共享代码的常量。那其实是关于**某一个 checkpoint 的 chat template** 的事实：对一个接受 `high` 的模型——大多数模型都接受——gateway 会把一个合法请求改写成模板会拒绝的请求，也就是说 README 自己的「新增或切换部署」流程带着一个静默的行为回归出厂。
+- 变更：改为 `VLLM_GATEWAY_REASONING_EFFORT_ALIAS`，放在 deployment profile 而不是 `.env`——它是被服务模型的属性，不是机器的属性。`run-gateway` 把它交给 gateway，共享前言先清掉它，因此一个对此只字未提的 profile 不会从残留环境里继承上一个模型的拼法。未设置即原样转发；格式非法在 import 时失败，而不是静默地不做别名。让普通流量免付 JSON 往返的原始字节预过滤保留，现在针对配置值。
+- 证据/结果：这是共享代码里最后一个模型专属常量。用生产 profile dry-run `run-gateway` 验证 alias 以 `high:xhigh` 到达，而省略它的 profile 即使环境里有残留值也保持未设置。49 项测试通过。
+
+### README 与 LOGBOOK 重写（accepted）
+
+- 动机：`README.md` 被指定为架构、安装、运维、客户端配置与验证的权威，却缺了上下文长度、KV 容量与精度决定，而且其中若干条陈述已被最近十五个 commit 作废；`LOGBOOK.md` 完全没有 2026-08-22 与 2026-08-23 两天，四个 phase 的取舍研究与那十五个 commit 全部未记录，同时一个已被推翻的「最终生产状态」标题坐在目录里，一份证据索引夹在两段历史之间。
+- 变更（README）：重新组织为 架构 → 上下文/精度/容量 → 配置边界 → 安装 → 运维 → 客户端与健康检查 → 新增或切换部署 → 验证与测量。补上原生 262,144 上下文、当前 1,358,930 GPU KV tokens / 5.18× 满长并发、FP8 e4m3 精度决定与其指针；补上重启会阻塞整个模型加载、启动限流与 `reset-failed` 恢复、gateway 对 `prompt_logprobs`/`echo` 的 400、`/dev/shm` 自动清扫、以及编译缓存的清理流程。更正 gateway 并发默认值、`.env` 与 profile 各自的职责、端口约定、以及验证命令中缺失的脚本与测试文件。研究数字与逐次实验一律不进 README。
+- 变更（LOGBOOK）：重组为 当前状态与权威来源 → 证据与产物路径 → 按日期的历史；三个同为 2026-08-21 的顶层小节合并为一个；补齐 2026-08-22 与 2026-08-23；修正九项已核实的文档缺陷——权威指向、被取代的「最终生产状态」标题、把 CPU/NUMA 放置归给 unit、`--model-path` 的错误 flag 名、`health_watchdog.sh` 的旧文件名、指向 README 不存在小节的引用、关于 AGENTS/CLAUDE 的失实断言、测试数量的自相矛盾，以及夹在文中的证据索引。
+- 证据/结果：README 自己的验证块逐字运行通过，49 项测试 OK；两份文档的内部引用全部落在真实存在的文件与小节上；文中每个数字都对着 profile、commit body、phase 文档或在跑的引擎核对过。未改 `scripts/`、`systemd/`、`config/`、`gateway.py`、`tests/`、`eval/`、`MEASUREMENT.md`，未重启任何服务。
+- 遗留：
+  - Phase 4 的决定文档只在树外的 `~/vllm-study-results/p4/`，而在产精度正是靠它决定的；`eval/` 目前只有 Phase 1–3。按 Phase 1–3 的先例，它应当同样入库。（已关闭，见下条）
+  - `eval/FINAL_CONFIG.md` 的标题是「推荐的最终配置」，内容是 BF16 KV 加 `--kv-cache-memory-bytes 26000000000`。那是 Phase 2 的产物，已被 Phase 4 取代，但从标题读不出来。（已关闭，见下条）
+  - `MEASUREMENT.md`「What no phase measured」称自由生成推理正确性“在任何 phase 都没有跑过”，Phase 4 已关闭该缺口，该节需要更新。（已关闭，见下条）
+  - harness 的启动失败恢复目标已从会漂移的私有副本改为从 git HEAD 读取已提交的 profile，但 `MEASUREMENT.md` 的「Reproducing a cell」仍按旧做法叮嘱刷新私有副本。（已关闭，见下条）
+  - `CLAUDE.md`/`AGENTS.md` 的 Environment 仍称 profile 是 CPU/NUMA 放置的权威来源，且未提及 `.env` 里的 `VLLM_HOST_GPUS`。**（仍开放，由用户单独处理）**
+
+### 关闭 Phase 4 与测量文档的遗留项（accepted）
+
+- 动机：上一条留下的五项遗留里有四项会让读者读到已经不成立的事实——决定在产精度的 Phase 4 文档不在树内、`eval/FINAL_CONFIG.md` 的标题自称是最终配置、`MEASUREMENT.md` 说自由生成正确性从未跑过、以及它仍按一份已被删除的私有副本描述 harness 的失败恢复路径。
+- 变更（`eval/`）：`PHASE4_DESIGN.md` 与 `PHASE4_RESULTS.md` 由 `~/vllm-study-results/p4/` 入库。设计逐字节原样——它在第一次比较运行之前冻结，这一性质本身是证据的一部分。结果只动两处：指向设计文档与 p4 产物的路径改为在 `eval/` 里能解析的形式，以及当时留下的两条交接注记标为已关闭（profile 变更已作为 `62db0d9` 提交；harness 的私有恢复副本已删除）。`FINAL_CONFIG.md` 更名为 `PHASE2_RECOMMENDATION.md` 并在开头写明被取代——不新写一份「当前配置」文档：在产配置的权威是 profile，叙述在 `README.md`，日期与回滚在本文件，理由与证据在 `PHASE4_RESULTS.md`，`eval/` 里再放第五份只会以同样的方式过时。Phase 3 的建议小节加一行前指，因为它写着「现在跑的是 BF16」；四处失效的文档间引用一并修好。
+- 变更（`MEASUREMENT.md`）：「What no phase measured」重写，写清两个 tier 现在是什么、能分辨到什么程度（正确性在实测 5–7% 不一致率下 80% power 可检出 3.4 pp；长驻留 800 步全对把深 decode 步骤错误率单侧压到 0.38 pp），以及仍然没测的三件事（agentic 多轮编码本机无可评分数据、小于约 3 pp 的变化、持续数小时的生产流量），并如实写明这两个 tier 的工具**不在** `eval/eval_suite.py` 里，而在 `/Data2/lzp/vllm-eval-p4/`。「Reproducing a cell」第 1 步改写为现状：harness 用 `git show HEAD:` 恢复已提交的 profile，因此新增了对 git 历史与一个能启动的 `HEAD` profile 的依赖。另修两处已失效的陈述：gateway 的准入上限不是 4/8 而是默认 32/32，以及推理轨迹参考已作为 fixture 入库，不再「仓库里没有任何备份」。
+- 证据/结果：数字逐条核对——在跑的引擎自报 `fp8_e4m3`、FlashInfer、GPU KV 1,358,930 tokens、262,144 满长 5.18×；`gateway.py` 的默认值为 32/32；`/Data2/lzp/vllm-eval/known-good.conf` 已不存在，`restore_profile.sh` 从 `HEAD` 读取；`eval/eval_suite.py` 与研究运行位置仍逐字节一致。README 的验证块逐字运行通过，49 项测试 OK；被改文档的引用全部落在真实存在的文件上。未改 `README.md`、`scripts/`、`systemd/`、`config/`、`gateway.py`、`tests/`，未重启任何服务。
+- 未做/仍开放：Phase 4 的逐题原始记录与打分脚本仍在树外（体量与「评测生成物不入库」的既有决定），`MEASUREMENT.md` 已点明这一依赖；`CLAUDE.md`/`AGENTS.md` 的那一项由用户单独处理。
+
+### venv 迁入仓库 `.venv`（accepted）
+
+- 动机：解释器与库此前在 `/Data/public/.venvs/vllm-runtime-py311`。其父目录 `/Data/public` 在这台 47 租户主机上是 `root:root` 0777 且没有 sticky bit，任何用户都可以改名或替换 `.venvs` 这个目录项，从而替换本服务实际执行的解释器。这不是整洁问题而是可篡改面。新位置 `/Data/lzp/vllm-service/.venv` 的父链是 `/Data/lzp` 0700 与仓库 0775，都属 lzp。
+- 变更（迁移本身）：同文件系统（`/dev/sdc`）原子改名，耗时 4 ms，7.8 GiB 未发生任何复制。改名之前先把 `.venv/` 写进 `.gitignore`，使它在任何时刻都不可能被 stage。venv 内部按迁移前扫描出的 60 个文本文件逐一重写绝对路径：`pyvenv.cfg` 的 `command`、`bin/` 下 56 个 shebang、3 个 activation script；另按新内容重算 42 份 dist-info 中的 56 条 `RECORD` 哈希与大小；删除 1,244 个 `__pycache__` 下共 8,394 个 `.pyc`（全部内嵌旧路径），交由首次导入重建。
+- 变更（引用）：deployment profile 的 `VLLM_PYTHON` 与 runtime `PATH`；`pyrightconfig.json` 改为约定式相对布局 `venvPath: "."` / `venv: ".venv"`，顺带去掉一处硬编码的主机绝对路径；`eval/eval_suite.py` 的 `CORPUS_SOURCE_ROOT`，并以 `cmp` 确认与 `/Data2/lzp/vllm-eval/eval_suite.py` 仍逐字节一致；树外 harness 的 8 个脚本；`CLAUDE.md` 与 `AGENTS.md` 的 Runtime Environment 段（两份仍只差自称文件名那一行）；`README.md` 架构段补一句，说明该解释器在仓库内、git 忽略、且 checkout 不可复现。`eval/PHASE3_CALIBRATION.md` 与既有 capture 里的旧路径是带日期的历史记录，不改写；上一条 venv 改名的 bundle 在证据表里标注为不可直接执行。
+- 不变项：model、checkpoint、served name、端口、GPU 6–7、TP2、`fp8_e4m3` KV、262144 context、batch 8192、prefix caching、32 GiB offload、reasoning-effort alias、gateway、systemd unit、selector 与 `.env` 都没有改变；Python 3.11.15 / vLLM 0.27.1 / torch 2.13.0+cu130 与迁移前相同。
+- 证据（身份）：五份 tuned L20 block-FP8 JSON 的 SHA-256 与迁移前记录逐条相同，且新路径的启动日志在 TP0 与 TP1 上各自加载了全部五份；`vllm._C_stable_libtorch` 与 `vllm._custom_ops` 导入成功；`hf`、`pip`、`vllm`、`uvicorn` 四个 console script 与 activation script 均可执行；venv 内已无任何文本文件指向旧路径；`bin/` 条目的 RECORD 失配从迁移前既有的 57 条降到 2 条，剩下两条是早于本次的 `bin/__pycache__` 缺失项。
+- 证据（运行）：引擎 4 分 30 秒恢复 health，略长于常态，与清空 bytecode 后的重编译相符；两个 unit `active` 且 `NRestarts=0`。容量与迁移前逐位相同：GPU KV 1,358,930 tokens、262,144 满长 5.18×、`fp8_e4m3`、FlashInfer。backend `/health`、gateway `/health/live`、`/health/ready`、`/health` 与认证 models 均 200，未认证的 models 与 chat completions 均 401；经 gateway 的一次 `reasoning_effort=high` 返回 259 字符 reasoning 且答案正确，同一取值直连引擎返回 400，说明 alias 仍在生效。README 的验证块逐字运行通过，49 项测试 OK；`git status` 只含本次的 8 个文件，`.venv` 下任何路径都无法被 track，`.git` 仍为 1.8 MiB。
+- 附带发现：Coder 镜像的同步层按名字排除 `.venv/`，但并不遵循 `.gitignore`——实测同样被 git 忽略的 `.venv-synctest/` 被同步，而 `.venv/` 没有。因此 `.venv` 这个名字本身是必要条件，换成任何其它名字都会把 7.8 GiB 拖进镜像同步。
+- 决定/回滚：接受。`/Data/public/.venvs` 清空后已删除。回滚 bundle 为 `~/rollback/venv-move-20260823T173204Z/`，其 `rollback.sh` 执行反向原子改名、还原 venv 内路径、revert 本次 commit 并重启服务。

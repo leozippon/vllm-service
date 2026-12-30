@@ -1,12 +1,10 @@
-"""Watchdog state machine: what it restarts, what it skips, and what it reports.
-
-Exit status 0 must mean the system was healthy this cycle. A restart is an
-intervention, not health, so a cycle that restarted something exits non-zero.
-"""
+"""Watchdog state machine, intervention exit codes, and state-dir ownership guards."""
 
 from __future__ import annotations
 
 import os
+import shutil
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -64,7 +62,7 @@ class WatchdogTests(unittest.TestCase):
             "VLLM_WATCHDOG_GATEWAY_THRESHOLD": "1",
         }
 
-    def run_watchdog(self, **overrides: str) -> subprocess.CompletedProcess:
+    def run_watchdog(self, **overrides: str) -> subprocess.CompletedProcess[str]:
         env = dict(self.env)
         env.update(overrides)
         return self.repo.run("health-watchdog", **env)
@@ -72,19 +70,45 @@ class WatchdogTests(unittest.TestCase):
     def counter(self, name: str) -> str:
         return (self.state_dir / f"{name}.fails").read_text(encoding="utf-8").strip()
 
-    def test_healthy_cycle_exits_zero(self) -> None:
+    def test_healthy_cycle_exits_zero_and_restricts_state_dir_mode(self) -> None:
         result = self.run_watchdog(FAIL_URL="")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertFalse(self.systemctl_log.exists(), result.stdout)
         self.assertEqual(self.counter("backend"), "0")
         self.assertEqual(self.counter("gateway"), "0")
+        self.assertEqual(stat.S_IMODE(self.state_dir.stat().st_mode), 0o700)
+
+    def test_symlinked_state_dir_is_rejected(self) -> None:
+        target = self.tmp / "symlink-target"
+        target.mkdir()
+        (self.tmp / "runtime").mkdir(parents=True)
+        self.state_dir.symlink_to(target)
+
+        result = self.run_watchdog(FAIL_URL="")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("unsafe state directory", result.stderr)
+        self.assertFalse(self.curl_log.exists())
+        self.assertEqual(list(target.iterdir()), [])
+
+    def test_unset_xdg_runtime_dir_uses_uid_scoped_tmp_fallback(self) -> None:
+        fallback = Path(f"/tmp/vllm-watchdog-{os.getuid()}")
+        existed = fallback.exists()
+        try:
+            result = self.run_watchdog(XDG_RUNTIME_DIR="", FAIL_URL="")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertTrue(fallback.is_dir())
+            self.assertFalse(fallback.is_symlink())
+            self.assertEqual(fallback.stat().st_uid, os.getuid())
+            self.assertEqual(stat.S_IMODE(fallback.stat().st_mode), 0o700)
+        finally:
+            if not existed:
+                shutil.rmtree(fallback, ignore_errors=True)
 
     def test_restart_is_an_intervention_not_health(self) -> None:
         failed = self.run_watchdog()
         self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
         self.assertEqual(self.counter("backend"), "1")
         self.assertEqual(self.counter("gateway"), "0")
-        # A failed restart must leave the counter standing.
         self.assertEqual(
             self.systemctl_log.read_text(encoding="utf-8").split(),
             ["--user", "restart", "--no-block", "test-backend.service"],
@@ -112,7 +136,7 @@ class WatchdogTests(unittest.TestCase):
                 self.assertFalse((self.state_dir / "backend.fails").exists())
 
     def test_corrupt_counter_is_treated_as_zero(self) -> None:
-        self.state_dir.mkdir(parents=True)
+        self.state_dir.mkdir(parents=True, mode=0o700)
         (self.state_dir / "backend.fails").write_text("abc\n", encoding="utf-8")
         result = self.run_watchdog(VLLM_WATCHDOG_BACKEND_THRESHOLD="3")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
@@ -120,7 +144,6 @@ class WatchdogTests(unittest.TestCase):
         self.assertFalse(self.systemctl_log.exists(), result.stdout)
 
     def test_probe_urls_default_to_the_deployment_port_pair(self) -> None:
-        """The engine on the declared port, the gateway on the next one."""
         env = {k: v for k, v in self.env.items() if not k.endswith("_URL")}
         env["FAIL_URL"] = ""
         result = self.repo.run("health-watchdog", **env)
@@ -134,7 +157,6 @@ class WatchdogTests(unittest.TestCase):
         )
 
     def test_unreadable_profile_is_an_unhealthy_cycle(self) -> None:
-        """Nothing can say where the deployment should answer, so nothing is healthy."""
         (self.repo.root / "config" / "deployments" / "active").unlink()
         result = self.run_watchdog(FAIL_URL="")
         self.assertNotEqual(result.returncode, 0, result.stdout)

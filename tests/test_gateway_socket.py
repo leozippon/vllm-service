@@ -1,14 +1,8 @@
-"""End-to-end gateway behaviour over a real socket.
-
-``httpx.ASGITransport`` collects ASGI messages in process and never exercises
-uvicorn's chunked framing, which is exactly where a mid-stream upstream failure
-becomes visible (or invisible) to a client. One real-server test covers it; the
-upstream stays a stub, because only the client-to-gateway socket needs to be
-real.
-"""
+"""End-to-end gateway behavior and lifespan cleanup over a real socket."""
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 import os
 import socket
 import threading
@@ -26,13 +20,11 @@ AUTH = {"Authorization": "Bearer test-key"}
 
 
 class _Upstream(httpx.AsyncBaseTransport):
-    """Streams one SSE frame, then either finishes cleanly or dies."""
-
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         fail = request.headers.get("x-test-fail") == "1"
 
         class _Body(httpx.AsyncByteStream):
-            async def __aiter__(self):
+            async def __aiter__(self) -> AsyncIterator[bytes]:
                 yield b'data: {"id": "1"}\n\n'
                 if fail:
                     raise RuntimeError("upstream died")
@@ -50,11 +42,12 @@ class _Upstream(httpx.AsyncBaseTransport):
 
 
 class SocketTests(unittest.TestCase):
-    def test_streaming_over_a_real_server(self) -> None:
+    def test_streaming_and_lifespan_over_a_real_server(self) -> None:
         previous = gateway.client
-        gateway.client = httpx.AsyncClient(
+        active_client = httpx.AsyncClient(
             transport=_Upstream(), base_url="http://upstream.invalid"
         )
+        gateway.client = active_client
         listener = socket.socket()
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind(("127.0.0.1", 0))
@@ -64,7 +57,7 @@ class SocketTests(unittest.TestCase):
                 gateway.app,
                 host="127.0.0.1",
                 port=port,
-                lifespan="off",
+                lifespan="on",
                 log_config=None,
                 access_log=False,
             )
@@ -88,15 +81,10 @@ class SocketTests(unittest.TestCase):
                 self.assertEqual(bad.status_code, 401)
                 self.assertEqual(bad.json()["error"]["type"], "auth_error")
 
-                # A complete stream: clean chunked framing, terminated by [DONE].
                 ok = c.post("/v1/chat/completions", headers=AUTH, content=b"{}")
                 self.assertEqual(ok.status_code, 200)
                 self.assertEqual(ok.text, 'data: {"id": "1"}\n\ndata: [DONE]\n\n')
 
-                # A mid-stream upstream failure must reach the client as an
-                # OpenAI-shaped error frame plus [DONE], with the body framing
-                # still closed cleanly -- reading it must not raise
-                # RemoteProtocolError.
                 broken = c.post(
                     "/v1/chat/completions",
                     headers={**AUTH, "x-test-fail": "1"},
@@ -112,6 +100,8 @@ class SocketTests(unittest.TestCase):
             server.should_exit = True
             thread.join(timeout=10)
             self.assertFalse(thread.is_alive(), "uvicorn did not stop")
+            self.assertTrue(active_client.is_closed)
+            listener.close()
             gateway.client = previous
 
 

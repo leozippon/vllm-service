@@ -1,32 +1,36 @@
 """Authenticated OpenAI-compatible proxy for one configured vLLM upstream.
 
-The gateway is a shared service for local projects. It intentionally has no
-model routing: every ``/v1`` request goes to the same upstream deployment.
+The gateway is a shared local proxy with no model routing: every /v1 request
+forwards to the active upstream deployment.
 
-- Everything under /v1/ is proxied byte-for-byte, with two deliberate
-  exceptions: the Authorization header is replaced with the gateway's own
-  upstream credential, and one reasoning_effort value is renamed if the active
-  deployment configures an alias. Requests that ask the engine for prompt
-  logprobs are refused with a 400 rather than forwarded, because serving one
-  over a long prompt exhausts device memory and kills the engine.
+- Requests under /v1/ are normalized to prevent dot-segment traversal and
+  forwarded byte-for-byte except that the client Authorization header is
+  replaced with the gateway upstream credential and hop-by-hop transport
+  headers are stripped. Requests asking for prompt logprobs (directly or via
+  echo) are refused with HTTP 400 so long prompts cannot materialize
+  chunk-by-vocabulary logits tensors on GPU memory.
 - Single Bearer key: VLLM_API_KEY from the process environment. systemd loads
-  .env through EnvironmentFile=; that is the only place the file is parsed.
-- A bounded in-flight cap is a guard rail against runaway clients, not a
-  throughput regulator -- the engine scheduler regulates throughput. A
-  successful stream holds its slot until the stream ends, the client
-  disconnects, or an error occurs.
+  .env through EnvironmentFile=.
+- Bounded in-flight admission acts as a runaway-client guard rail while the
+  vLLM scheduler regulates prefix-aware and KV-aware concurrency. A streaming
+  response holds its slot until completion, client disconnect, or error.
 
-Run:  scripts/run-gateway
+Run: scripts/run-gateway
 """
 
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+import hmac
 import json
 import logging
 import math
 import os
+import posixpath
 import re
+from urllib.parse import unquote
 
 import httpx
 from fastapi import FastAPI, Request
@@ -34,11 +38,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 
 def _env(name: str) -> str:
-    """Read one configuration value from the process environment.
-
-    systemd loads ``.env`` through ``EnvironmentFile=``; that is the single
-    place the file is parsed. Manual runs must source it first.
-    """
+    """Read one configuration value from the process environment."""
 
     return os.environ.get(name, "").strip()
 
@@ -71,21 +71,11 @@ def _env_positive_float(name: str, default: float) -> float:
 DEFAULT_UPSTREAM_BASE = "http://127.0.0.1:8010"
 UPSTREAM_BASE = _env("VLLM_GATEWAY_UPSTREAM_URL") or DEFAULT_UPSTREAM_BASE
 
-# Guard rail, not a regulator: the engine scheduler decides throughput, and it
-# is prefix-cache and KV aware where the gateway is blind. These bounds only
-# stop a runaway client from exhausting the gateway process. Keep
-# MAX_CONCURRENCY at or above the engine's --max-num-seqs.
-MAX_CONCURRENCY = _env_int("VLLM_GATEWAY_MAX_CONCURRENCY", 32, minimum=1)
+MAX_CONCURRENCY = _env_int("VLLM_GATEWAY_MAX_CONCURRENCY", 256, minimum=1)
 MAX_QUEUE = _env_int("VLLM_GATEWAY_MAX_QUEUE", 32, minimum=0)
 QUEUE_TIMEOUT_SECONDS = _env_positive_float(
     "VLLM_GATEWAY_QUEUE_TIMEOUT_SECONDS", 300.0
 )
-
-# A non-streaming generation emits no bytes until it is complete, so the read
-# timeout bounds the whole generation rather than an idle gap. The largest
-# plausible single agent turn is ~60,000 output tokens; at ~50 ms per output
-# token under the target concurrency that is ~3,000 s, so 3,600 s keeps ~20%
-# headroom while staying finite -- a genuinely wedged request still fails.
 READ_TIMEOUT_SECONDS = _env_positive_float(
     "VLLM_GATEWAY_READ_TIMEOUT_SECONDS", 3600.0
 )
@@ -93,56 +83,72 @@ REQUEST_TIMEOUT = httpx.Timeout(
     connect=5.0, read=READ_TIMEOUT_SECONDS, write=120.0, pool=10.0
 )
 HEALTH_TIMEOUT = httpx.Timeout(connect=2.0, read=5.0, write=5.0, pool=5.0)
+CLIENT_LIMITS = httpx.Limits(
+    max_connections=MAX_CONCURRENCY + 64,
+    max_keepalive_connections=MAX_CONCURRENCY + 16,
+)
 _RETRY_AFTER = str(max(1, int(QUEUE_TIMEOUT_SECONDS)))
 
-# Header names are lowercase bytes in the ASGI scope.
 SKIP_HEADERS = frozenset(
     (
         b"host",
         b"authorization",
         b"content-length",
         b"connection",
+        b"keep-alive",
+        b"te",
+        b"trailer",
         b"transfer-encoding",
+        b"upgrade",
         b"accept-encoding",
     )
 )
+PASSTHROUGH_HEADERS = frozenset(
+    ("content-type", "cache-control", "x-request-id", "retry-after")
+)
 
-# OpenAI names a model's top reasoning tier "high"; a chat template may name it
-# something else and reject "high" outright. That is a property of the served
-# model rather than of the gateway, so the deployment profile configures the
-# alias and run-gateway hands it over. Unset means forward reasoning_effort
-# untouched, which is right for a template that accepts OpenAI's own names.
-# Values with no counterpart are deliberately left to fail with the template's
-# own message.
-_EFFORT_KEY = b'"reasoning_effort"'
-EFFORT_ALIAS = _env("VLLM_GATEWAY_REASONING_EFFORT_ALIAS")
-if EFFORT_ALIAS and not re.fullmatch(r"[^:\s]+:[^:\s]+", EFFORT_ALIAS):
-    raise SystemExit(
-        "VLLM_GATEWAY_REASONING_EFFORT_ALIAS must be <from>:<to>, got "
-        f"{EFFORT_ALIAS!r}"
-    )
-EFFORT_FROM, _, EFFORT_TO = EFFORT_ALIAS.partition(":")
-_EFFORT_FROM_JSON = json.dumps(EFFORT_FROM).encode()
-
-# Asking for prompt logprobs makes the engine skip the prefix cache and
-# re-prefill the whole prompt, materialising a chunk-by-vocabulary logits tensor
-# -- 8192 x 248,320 at this deployment's --max-num-batched-tokens -- which
-# exhausts device memory and terminates the engine. One accidental request has
-# already taken the service down, so it is refused at the door.
-_PROMPT_LOGPROBS_MARKERS = (b'"prompt_logprobs"', b'"echo"')
+_FORBIDDEN_PATH_CHARS = ("?", "#", "\\", "\x00")
+_PROMPT_LOGPROBS_KEY_RE = re.compile(rb'"(?:prompt_logprobs|echo)"\s*:')
 _PROMPT_LOGPROBS_ROUTES = ("chat/completions", "completions")
 
 API_KEY = _env("VLLM_API_KEY")
 if not API_KEY:
     raise SystemExit("VLLM_API_KEY is required in the environment")
+_API_KEY_BYTES = API_KEY.encode("utf-8")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("vllm-gateway")
 
+
+def _build_client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        base_url=UPSTREAM_BASE,
+        timeout=REQUEST_TIMEOUT,
+        limits=CLIENT_LIMITS,
+    )
+
+
+client = _build_client()
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    global client
+    if client.is_closed:
+        client = _build_client()
+    try:
+        yield
+    finally:
+        await client.aclose()
+
+
 app = FastAPI(
-    title="vLLM Gateway", docs_url=None, redoc_url=None, openapi_url=None
+    title="vLLM Gateway",
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
+    lifespan=_lifespan,
 )
-client = httpx.AsyncClient(base_url=UPSTREAM_BASE, timeout=REQUEST_TIMEOUT)
 
 _sem = asyncio.Semaphore(MAX_CONCURRENCY)
 _admitted = 0
@@ -180,7 +186,10 @@ def _release_slot() -> None:
 
 def authorized(request: Request) -> bool:
     auth = request.headers.get("authorization", "")
-    return auth.lower().startswith("bearer ") and auth[7:].strip() == API_KEY
+    if auth[:7].lower() != "bearer ":
+        return False
+    token = auth[7:].strip().encode("utf-8")
+    return hmac.compare_digest(token, _API_KEY_BYTES)
 
 
 def _error(
@@ -200,42 +209,41 @@ def _error(
     )
 
 
-def _normalize_effort(body: bytes) -> bytes:
-    """Rename one reasoning tier to the spelling this model's template expects.
+def _normalize_v1_path(raw_path: str) -> tuple[str, str] | None:
+    """Validate and normalize a /v1 subpath against encoded traversal."""
 
-    The scan is a substring test on raw bytes so that ordinary traffic -- which
-    already sends the model's own name, and cannot match the leading quote of
-    the aliased value -- never pays for a JSON round trip of a multi-megabyte
-    body.
-    """
+    if not raw_path or any(c in raw_path for c in _FORBIDDEN_PATH_CHARS):
+        return None
+    norm_raw = posixpath.normpath(f"/v1/{raw_path}")
+    if not norm_raw.startswith("/v1/"):
+        return None
 
-    if not EFFORT_FROM:
-        return body
-    if _EFFORT_KEY not in body or _EFFORT_FROM_JSON not in body:
-        return body
-    try:
-        payload = json.loads(body)
-    except ValueError:
-        return body
-    if not isinstance(payload, dict):
-        return body
-    if payload.get("reasoning_effort") != EFFORT_FROM:
-        return body
-    payload["reasoning_effort"] = EFFORT_TO
-    log.info('reasoning_effort "%s" mapped to "%s"', EFFORT_FROM, EFFORT_TO)
-    return json.dumps(payload).encode()
+    decoded = raw_path
+    for _ in range(4):
+        nxt = unquote(decoded)
+        if any(c in nxt for c in _FORBIDDEN_PATH_CHARS):
+            return None
+        if not posixpath.normpath(f"/v1/{nxt}").startswith("/v1/"):
+            return None
+        if nxt == decoded:
+            break
+        decoded = nxt
+    else:
+        if unquote(decoded) != decoded:
+            return None
+
+    norm_decoded = posixpath.normpath(f"/v1/{decoded}")
+    if not norm_decoded.startswith("/v1/"):
+        return None
+    return (norm_raw.removeprefix("/v1/"), norm_decoded.removeprefix("/v1/"))
 
 
 def _prompt_logprobs_refused(path: str, body: bytes) -> JSONResponse | None:
-    """Refuse a request that would make the engine compute prompt logprobs.
-
-    Like the reasoning-effort alias, the raw-byte prefilter keeps ordinary
-    traffic from paying for a JSON round trip of a multi-megabyte body.
-    """
+    """Refuse requests that would force vLLM to compute prompt logprobs."""
 
     if path not in _PROMPT_LOGPROBS_ROUTES:
         return None
-    if not any(marker in body for marker in _PROMPT_LOGPROBS_MARKERS):
+    if _PROMPT_LOGPROBS_KEY_RE.search(body) is None:
         return None
     try:
         payload = json.loads(body)
@@ -244,10 +252,6 @@ def _prompt_logprobs_refused(path: str, body: bytes) -> JSONResponse | None:
     if not isinstance(payload, dict):
         return None
     if payload.get("prompt_logprobs") is None:
-        # vLLM also derives prompt logprobs from echo: from top_logprobs for
-        # chat completions, which defaults to 0 rather than null and so always
-        # requests them, and from logprobs for completions, which defaults to
-        # null and so only requests them when the client sets it.
         if not payload.get("echo"):
             return None
         if path == "completions" and payload.get("logprobs") is None:
@@ -313,34 +317,57 @@ async def proxy_v1(path: str, request: Request) -> Response:
             headers={"WWW-Authenticate": "Bearer"},
         )
 
+    raw_target = request.scope.get("raw_path")
+    if isinstance(raw_target, (bytes, bytearray)) and raw_target:
+        raw_without_query = bytes(raw_target).split(b"?", 1)[0].decode("latin-1")
+        if not raw_without_query.startswith("/v1/"):
+            return _error("Invalid request path", "invalid_request_error", 400)
+        candidate_path = raw_without_query.removeprefix("/v1/")
+    else:
+        candidate_path = path
+
+    normalized = _normalize_v1_path(candidate_path)
+    if normalized is None:
+        log.warning("rejected invalid request path /v1/%r", candidate_path)
+        return _error("Invalid request path", "invalid_request_error", 400)
+    forward_subpath, route_subpath = normalized
+
+    if _admitted >= _admit_limit:
+        log.warning("rejected: gateway queue is full (%d)", _admit_limit)
+        return _error(
+            "Too many concurrent requests",
+            "rate_limit_error",
+            429,
+            headers={"Retry-After": _RETRY_AFTER},
+        )
+
     body = await request.body()
-    if path == "chat/completions":
-        body = _normalize_effort(body)
-    refusal = _prompt_logprobs_refused(path, body)
+    refusal = _prompt_logprobs_refused(route_subpath, body)
     if refusal is not None:
         return refusal
 
-    # Header values are bytes on the wire. Forward them as bytes: httpx encodes
-    # str header values as ASCII, so any non-ASCII value would raise.
-    headers = [(k, v) for k, v in request.headers.raw if k not in SKIP_HEADERS]
+    headers = [
+        (k, v) for k, v in request.headers.raw if k.lower() not in SKIP_HEADERS
+    ]
     headers.append((b"authorization", f"Bearer {API_KEY}".encode()))
-    # Raw bytes are passed through without content-encoding, so never let the
-    # upstream compress.
     headers.append((b"accept-encoding", b"identity"))
 
-    log.info("%s /v1/%s bytes=%d", request.method, path, len(body))
+    log.info("%s /v1/%s bytes=%d", request.method, forward_subpath, len(body))
 
     try:
         upstream_req = client.build_request(
             request.method,
-            f"/v1/{path}",
+            f"/v1/{forward_subpath}",
             params=request.query_params,
             headers=headers,
             content=body,
         )
     except httpx.InvalidURL as exc:
-        log.warning("invalid request path /v1/%r: %s", path, exc)
+        log.warning("invalid request path /v1/%r: %s", forward_subpath, exc)
         return _error(f"invalid request path: {exc}", "invalid_request_error", 400)
+    if not upstream_req.url.path.startswith("/v1/"):
+        log.warning("rejected escaped upstream path %r", upstream_req.url.path)
+        return _error("Invalid request path", "invalid_request_error", 400)
 
     try:
         await _acquire_slot()
@@ -367,7 +394,6 @@ async def proxy_v1(path: str, request: Request) -> Response:
         try:
             streamed = await client.send(upstream_req, stream=True)
         except httpx.TimeoutException as exc:
-            # Must precede RequestError: TimeoutException is a subclass of it.
             log.warning("upstream timed out after %.0fs: %s", READ_TIMEOUT_SECONDS, exc)
             return _error(
                 f"upstream did not respond within {READ_TIMEOUT_SECONDS:.0f}s",
@@ -379,19 +405,19 @@ async def proxy_v1(path: str, request: Request) -> Response:
             return _error(f"upstream unreachable: {exc}", "upstream_error", 502)
 
         upstream_resp = streamed
+        passthrough_headers = {
+            k: v
+            for k, v in streamed.headers.items()
+            if k.lower() in PASSTHROUGH_HEADERS
+        }
         if streamed.status_code >= 400:
             content = await streamed.aread()
             return Response(
                 content=content,
                 status_code=streamed.status_code,
-                media_type=streamed.headers.get("content-type"),
+                headers=passthrough_headers,
             )
 
-        passthrough_headers = {
-            k: v
-            for k, v in streamed.headers.items()
-            if k.lower() in ("content-type", "cache-control", "x-request-id")
-        }
         is_sse = streamed.headers.get("content-type", "").startswith(
             "text/event-stream"
         )
@@ -401,11 +427,8 @@ async def proxy_v1(path: str, request: Request) -> Response:
                 async for chunk in streamed.aiter_raw():
                     yield chunk
             except Exception as exc:
-                # Not BaseException: a client disconnect must still cancel us.
                 log.warning("upstream stream failed after start: %s", exc)
                 if not is_sse:
-                    # No safe in-band error frame; let the framing truncate so
-                    # the client's transport reports the failure.
                     raise
                 error = json.dumps(
                     {
@@ -417,7 +440,6 @@ async def proxy_v1(path: str, request: Request) -> Response:
                         }
                     }
                 )
-                # Matches what vLLM itself emits on a mid-stream failure.
                 yield f"data: {error}\n\ndata: [DONE]\n\n".encode()
 
         response = _HeldStreamingResponse(

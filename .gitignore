@@ -13,10 +13,11 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 
-# Evaluation data: results and corpus are data and stay outside the repository
+# Evaluation artifacts kept outside version control
 eval/results/
 eval/corpus/
 
-# Python runtime environment: the service executes from here.
-# 7.8 GB, holds locally tuned kernel files, never enters git.
+# Python runtime environment
+.venv
 .venv/
+.venv*

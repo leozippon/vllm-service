@@ -1,28 +1,24 @@
 #!/usr/bin/env bash
-# Timer-driven liveness watchdog for the single active vLLM deployment.
+# Timer-driven liveness watchdog for the active vLLM deployment.
 #
-# Exit status 0 means the system was healthy this cycle, or was legitimately
-# transitioning and nothing was evaluated. Any failed probe exits non-zero,
-# including one whose restart succeeded: a restart is an intervention, not
-# health, and a permanently non-serving system must never report success.
+# Exit status 0 means the deployment was healthy or legitimately transitioning.
+# Any failed probe exits non-zero even when its restart succeeded.
 
 set -u
 
-# The probes follow the active deployment's port pair rather than a literal, so
-# they cannot outlive a port change. An unreadable deployment exits non-zero, which
-# for a watchdog means "unhealthy this cycle" -- the honest answer when nothing
-# can say where the deployment should be answering.
 # shellcheck source=/dev/null
 source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/_profile.sh"
 load_deployment
 
-STATE_DIR="${XDG_RUNTIME_DIR:-/tmp}/vllm-watchdog"
+if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
+    STATE_DIR="$XDG_RUNTIME_DIR/vllm-watchdog"
+else
+    STATE_DIR="/tmp/vllm-watchdog-$UID"
+fi
 UPSTREAM_URL="${VLLM_WATCHDOG_UPSTREAM_URL:-http://127.0.0.1:$VLLM_PORT/health}"
 GATEWAY_URL="${VLLM_WATCHDOG_GATEWAY_URL:-http://127.0.0.1:$((VLLM_PORT + 1))/health/live}"
 BACKEND_UNIT="${VLLM_WATCHDOG_BACKEND_UNIT:-vllm.service}"
 GATEWAY_UNIT="${VLLM_WATCHDOG_GATEWAY_UNIT:-vllm-gateway.service}"
-# vllm.service now reports activating for the whole model load, so the backend
-# threshold only debounces a running engine and no longer has to cover startup.
 BACKEND_THRESHOLD="${VLLM_WATCHDOG_BACKEND_THRESHOLD:-3}"
 GATEWAY_THRESHOLD="${VLLM_WATCHDOG_GATEWAY_THRESHOLD:-3}"
 
@@ -36,7 +32,12 @@ validate_threshold() {
 
 validate_threshold VLLM_WATCHDOG_BACKEND_THRESHOLD "$BACKEND_THRESHOLD"
 validate_threshold VLLM_WATCHDOG_GATEWAY_THRESHOLD "$GATEWAY_THRESHOLD"
-mkdir -p "$STATE_DIR"
+
+if [[ -L "$STATE_DIR" ]] || ! install -d -m 700 -- "$STATE_DIR" 2>/dev/null || \
+   [[ ! -d "$STATE_DIR" || ! -O "$STATE_DIR" || -L "$STATE_DIR" ]]; then
+    printf 'health-watchdog: unsafe state directory: %s\n' "$STATE_DIR" >&2
+    exit 1
+fi
 
 check() {  # <name> <health-url> <service> <threshold>
     local name=$1 url=$2 service=$3 threshold=$4
@@ -64,12 +65,7 @@ check() {  # <name> <health-url> <service> <threshold>
     if ((fails >= threshold)); then
         printf '%s unhealthy %d consecutive times -> restarting %s\n' \
             "$name" "$threshold" "$service"
-        # --no-block: stopping the backend can take up to TimeoutStopSec, and
-        # waiting for it would leave the gateway unprobed for that long. Safe
-        # because the unit reports activating while it restarts, so the next
-        # cycle skips instead of restarting again.
         if systemctl --user restart --no-block "$service"; then
-            # Give the service a full threshold window to come back.
             printf '0\n' >"$state_file"
         else
             printf '%s restart failed: %s\n' "$name" "$service" >&2
@@ -80,6 +76,5 @@ check() {  # <name> <health-url> <service> <threshold>
 
 status=0
 check backend "$UPSTREAM_URL" "$BACKEND_UNIT" "$BACKEND_THRESHOLD" || status=1
-# Probe gateway liveness so backend loading does not recycle a healthy gateway.
 check gateway "$GATEWAY_URL" "$GATEWAY_UNIT" "$GATEWAY_THRESHOLD" || status=1
 exit "$status"
