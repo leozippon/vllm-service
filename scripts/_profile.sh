@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Shared preamble for the entry scripts: runtime interpreter, argument merging,
 # and loaders for model profiles and the shared deployment. Sourced, never executed.
 
@@ -13,6 +14,7 @@ REPO_ROOT=$(cd -- "$SCRIPT_DIR/.." && pwd)
 PROFILES_DIR="$REPO_ROOT/config/profiles"
 DEPLOYMENTS_DIR="$REPO_ROOT/config/deployments"
 
+# shellcheck disable=SC2034
 VLLM_PYTHON="$REPO_ROOT/.venv/bin/python"
 
 valid_name() {
